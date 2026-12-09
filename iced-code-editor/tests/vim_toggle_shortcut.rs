@@ -2,9 +2,14 @@
 //! its interaction with the platform save shortcut, and the effects of
 //! toggling Vim mode via `Message::ToggleVimMode`.
 
+use std::sync::{Mutex, PoisonError};
+
 use iced::widget::canvas;
 use iced::{Event, Point, Rectangle, Size, keyboard, mouse};
 use iced_code_editor::{CodeEditor, Message, VimMode};
+
+// The library shares editor focus across this integration test process.
+static EDITOR_FOCUS: Mutex<()> = Mutex::new(());
 
 fn key_event(
     key: &str,
@@ -38,6 +43,7 @@ fn routed_message(editor: &mut CodeEditor, event: &Event) -> Option<Message> {
 
 #[test]
 fn vim_toggle_shortcut_routes_real_keyboard_event() {
+    let _focus = EDITOR_FOCUS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut editor = CodeEditor::new("abc", "txt");
     let toggle_modifiers =
         keyboard::Modifiers::COMMAND | keyboard::Modifiers::ALT;
@@ -61,6 +67,7 @@ fn vim_toggle_shortcut_routes_real_keyboard_event() {
 
 #[test]
 fn write_shortcut_routes_to_shared_write_request() {
+    let _focus = EDITOR_FOCUS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut editor = CodeEditor::new("abc", "txt").with_vim_enabled(true);
     let save_modifiers = if cfg!(target_os = "macos") {
         keyboard::Modifiers::COMMAND
@@ -79,6 +86,7 @@ fn write_shortcut_routes_to_shared_write_request() {
 
 #[test]
 fn vim_toggle_message_preserves_content_and_reenters_normal() {
+    let _focus = EDITOR_FOCUS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut editor = CodeEditor::new("abc", "txt");
     let original = editor.content();
 
