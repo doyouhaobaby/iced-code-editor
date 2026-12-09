@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   following text, and participates in line wrapping. Cancelling composition
   restores the original layout without editing the buffer.
 
+### Changed
+
+- Update the lockfile to replace yanked releases of `pin-project-lite`, `serde`,
+  `serde_core`, and `serde_derive`.
+
 ### Security
 
 - chore: `.cargo/audit.toml` drops the ignores for the two `quick-xml`
