@@ -24,20 +24,23 @@ Screenshot of the demo application:
 
 ## Features
 
-- **Syntax highlighting** for multiple programming languages via [syntect](https://github.com/trishume/syntect)
+- **Syntax highlighting** for multiple programming languages via [syntect](https://github.com/trishume/syntect), with a choice of bundled syntax themes and per-token-kind color overrides (keys, strings, numbers, literals, comments, punctuation)
 - **Line numbers** with styled gutter
-- **Text selection** via mouse drag and keyboard shortcuts
+- **Text selection** via mouse drag, Shift+Click and keyboard shortcuts
 - **Clipboard operations** (copy, paste)
 - **Undo/Redo** with smart command grouping and configurable history
-- **Custom scrollbars** with themed styling
-- **Focus management** for multiple editors
+- **Custom scrollbars** — thin, themed pill scrollers that stay faint until the pointer comes near
+- **Focus management** for multiple editors — a click outside an editor releases its keyboard focus
 - **Native Iced theme support** - Automatically adapts to all 23+ built-in Iced themes
 - **Line wrapping** to split long lines
-- **Code folding** to collapse/expand indentation-based blocks
-- **High performance** canvas-based rendering
+- **Code folding** to collapse/expand indentation-based blocks, with fold markers shown always, on gutter hover, or never, on either side of the line numbers
+- **High performance** canvas-based rendering — large pastes, select-all and syntax highlighting of big files stay responsive
 - **Search and replace** text
 - **Command palette** (`Ctrl+Shift+P`) listing every editor action, extensible with the host application's own commands
 - **Language Server Protocol** (LSP) support
+- **Diagnostic underlines** with severity colors, including wrapped lines, and their messages on hover
+- **Virtual text** — text drawn inside a line without being in the buffer, such as LSP inlay hints, and hidden per editor on demand
+- **Range styles** — host-defined colors over the syntax highlighting, such as LSP semantic tokens
 - **Auto indentation** with custom indent style
 - **Auto-closing brackets/quotes** with surround selection
 - **Matching bracket/quote highlight** — highlights the paired bracket or quote next to the cursor
@@ -58,16 +61,17 @@ Add this to your `Cargo.toml`:
 ```toml
 [dependencies]
 iced = "0.14"
-iced-code-editor = "0.5"
+iced-code-editor = "0.7"
 ```
 
 ### Basic Example
 
 Here's a minimal example to integrate the code editor into your Iced application:
 
-> **Note:** `CodeEditor` does not automatically lose focus when another widget is clicked.
-> You must call `editor.lose_focus()` whenever another interactive widget is activated.
-> The pattern below uses `mouse_area` to detect clicks on sibling widgets.
+> **Note:** A press outside the editor releases its keyboard focus automatically.
+> Call `editor.lose_focus()` when focus moves *without* a click, such as keyboard
+> navigation or a programmatic focus change. The `mouse_area` pattern below still
+> works, but is no longer required for clicks.
 
 ```rust
 use iced::widget::{column, container, mouse_area, text_input};
@@ -108,11 +112,11 @@ impl MyApp {
             }
             Message::InputChanged(value) => {
                 self.input_value = value;
-                self.editor.lose_focus(); // required: transfer focus away from editor
+                self.editor.lose_focus(); // explicit transfer, e.g. for keyboard focus
                 Task::none()
             }
             Message::InputClicked => {
-                self.editor.lose_focus(); // required: transfer focus away from editor
+                self.editor.lose_focus(); // explicit transfer, e.g. for keyboard focus
                 Task::none()
             }
         }
@@ -234,8 +238,8 @@ The editor supports a comprehensive set of keyboard shortcuts:
 | **Ctrl + Home** / **Ctrl + End**       | Jump to start/end of document |
 | **Page Up** / **Page Down**            | Move cursor one page up/down  |
 | **Shift + Page Up** / **Shift + Page Down** | Select one page up/down  |
+| **Shift + Click**                      | Extend the selection from its anchor (or the caret) to the clicked position |
 | **Ctrl + Page Up** / **Ctrl + Page Down** | *Not handled* — left uncaptured for the host application to bind (the usual previous/next-tab combination). The same holds for **Alt + Page Up/Down**. |
-| **Shift + Tab**                        | Move focus to the previous editor |
 
 ### Editing
 
@@ -248,6 +252,7 @@ The editor supports a comprehensive set of keyboard shortcuts:
 | **Shift + Delete** | Delete selected text (same as Delete when selection exists)              |
 | **Enter**          | Insert new line                                                          |
 | **Tab**            | Insert indent                                                            |
+| **Shift + Tab**    | Remove one indentation level before each cursor                          |
 | **Alt + Up/Down**  | Move current line (or selected lines) up/down                            |
 | **Shift + Alt + Up/Down** | Duplicate current line (or selected lines) above/below            |
 | **Ctrl + /**       | Toggle line comment on current line (or selected lines)                  |
@@ -342,6 +347,8 @@ These shortcuts are active only when code folding is enabled:
 | **Ctrl + J** | Unfold all blocks                               |
 
 You can also click the fold chevrons (▼ / ▶) in the gutter to collapse or expand a block.
+When they are configured to appear only on hover (see
+[Fold markers](#fold-markers)), move the pointer over the gutter to reveal them.
 
 ### LSP Completion
 
@@ -408,6 +415,10 @@ match event {
 
 Unknown IDs should be ignored or logged explicitly. The editor emits custom
 action IDs unchanged and does not interpret or execute them internally.
+
+`EditorMessage` is `#[non_exhaustive]`: new editor features add variants, so a
+`match` on it always needs a wildcard arm. Forwarding that arm to
+`editor.update`, as above, is what keeps every built-in feature working.
 
 The built-in labels follow the language configured with `set_language`.
 Custom-entry labels are supplied by the host application, so localize those
@@ -527,6 +538,60 @@ for theme in iced::Theme::ALL {
 }
 ```
 
+#### Syntax theme and token colors
+
+Code tokens are colored by a syntect theme. By default it is `base16-ocean`,
+in its dark or light variant to match the editor background. Pick another
+bundled theme with `Style::syntax_theme_name`, and override the color of
+common token kinds with `Style::token_colors`:
+
+```rust
+use iced::Color;
+use iced_code_editor::{TokenColors, theme};
+
+let mut style = theme::from_iced_theme(&iced::Theme::Dark);
+
+// Any syntect bundled theme: "base16-ocean.dark", "base16-eighties.dark",
+// "base16-mocha.dark", "base16-ocean.light", "InspiredGitHub",
+// "Solarized (dark)", "Solarized (light)". An unknown name falls back to
+// the automatic choice.
+style.syntax_theme_name = Some("base16-mocha.dark");
+
+// Recolor token kinds by TextMate scope, across grammars (JSON, YAML,
+// JavaScript, Rust, ...). `None` keeps the syntax theme's color.
+style.token_colors = TokenColors {
+    key: Some(Color::from_rgb(0.55, 0.75, 1.0)),
+    string: Some(Color::from_rgb(0.65, 0.85, 0.5)),
+    number: Some(Color::from_rgb(0.95, 0.65, 0.4)),
+    ..TokenColors::default()
+};
+
+editor.set_theme(style);
+```
+
+Object keys (JSON and YAML keys, object-literal keys) take the `key` color
+even though they are quoted strings. Tokens that a theme draws as a
+background highlight, such as invalid syntax in base16 themes, always fall
+back to a legible color, so half-typed code never disappears.
+
+### Adding syntaxes
+
+Languages that syntect (or `two-face`) does not ship can be added at startup, in Sublime Text's
+`.sublime-syntax` format. A registered syntax is picked by its `file_extensions`, like the bundled ones,
+and is looked up first, so it can also replace a bundled one. Registered syntaxes form a small set of
+their own (adding to the bundled set would re-link every bundled grammar, which takes hundreds of
+milliseconds): they can include each other by scope (`include: scope:source.zig`), so register the
+grammars a definition includes along with it.
+
+```rust
+// Before the first editor highlights text: the syntax set is built once per process.
+let zig = std::fs::read_to_string("syntaxes/zig.sublime-syntax")?;
+let zx = std::fs::read_to_string("syntaxes/zx.sublime-syntax")?; // includes scope:source.zig
+iced_code_editor::register_syntaxes([zig.as_str(), zx.as_str()])?;
+
+let editor = iced_code_editor::CodeEditor::new(source, "zx");
+```
+
 ### Getting and Setting Content
 
 ```rust
@@ -592,6 +657,10 @@ let editor = CodeEditor::new("code", "rs")
     .with_wrap_enabled(true)
     .with_wrap_column(Some(80));
 
+// Change the wrap column at runtime (`None` = viewport width)
+editor.set_wrap_column(Some(100));
+assert_eq!(editor.wrap_column(), Some(100));
+
 // Disable wrapping
 editor.set_wrap_enabled(false);
 
@@ -602,6 +671,8 @@ if editor.wrap_enabled() {
 ```
 
 When enabled, wrapped lines show a continuation indicator (↪) in the line number gutter.
+
+The wrap column is measured in narrow-character columns and `Some(0)` is normalized to `Some(1)`. It is kept while wrapping is disabled, so re-enabling wrapping restores it. Changing it while wrapping is enabled resets the horizontal scroll.
 
 ### Enable/disable code folding
 
@@ -643,6 +714,31 @@ if editor.is_folded(0) {
 ```
 
 When folding is disabled, the collapsed state is preserved (so re-enabling restores the previously collapsed blocks) but no lines are hidden.
+
+#### Fold markers
+
+`FoldMarkers` chooses when the chevrons are drawn, and `FoldMarkerPosition`
+which side of the line numbers their column sits on:
+
+```rust
+use iced_code_editor::{FoldMarkerPosition, FoldMarkers};
+
+// Default: chevrons always visible, between the line numbers and the text.
+editor.set_fold_markers(FoldMarkers::Always);
+
+// Show them only while the pointer is over the gutter. Collapsed blocks keep
+// their ▶ so hidden content stays discoverable.
+editor.set_fold_markers(FoldMarkers::OnGutterHover);
+
+// Never show them: their column is freed and the text moves closer to the
+// line numbers. Folding still works with the shortcuts and the API above.
+editor.set_fold_markers(FoldMarkers::Never);
+
+// Put the chevron column at the outer edge of the gutter instead.
+editor.set_fold_marker_position(FoldMarkerPosition::BeforeLineNumbers);
+
+assert_eq!(editor.fold_marker_position(), FoldMarkerPosition::BeforeLineNumbers);
+```
 
 ### Enable/disable line numbers
 
@@ -752,7 +848,7 @@ if editor.sticky_scroll_enabled() {
 }
 ```
 
-At most five headers are pinned at once, so a deeply nested block cannot bury the code being read. Enclosing blocks are detected from **indentation**, exactly like code folding: the feature needs no language grammar and works on any file, but it follows how the file is indented rather than how it parses. Only the detection is shared — the two features are independently toggled, so `set_folding_enabled(false)` removes the fold chevrons and leaves the pinned headers in place. Pinned headers keep the syntax colors of the code they mirror, reusing the per-line highlight cache, and stay anchored to the gutter instead of following the horizontal scroll, so they remain readable when a long line is scrolled sideways.
+At most five headers are pinned at once, so a deeply nested block cannot bury the code being read. Enclosing blocks are detected from **indentation**, exactly like code folding: the feature needs no language grammar and works on any file, but it follows how the file is indented rather than how it parses. Only the detection is shared — the two features are independently toggled, so `set_folding_enabled(false)` removes the fold chevrons and leaves the pinned headers in place. Pinned headers keep the syntax colors, range styles and virtual text of the code they mirror, reusing the per-line highlight cache, and stay anchored to the gutter instead of following the horizontal scroll, so they remain readable when a long line is scrolled sideways.
 
 ### Indentation
 
@@ -831,13 +927,88 @@ if editor.bracket_pair_colorization_enabled() {
 }
 ```
 
+### Virtual text
+
+Virtual text is drawn inside a line without being part of the buffer, which suits LSP inlay hints or inline debug values. Each source owns a named layer, so it can replace its items without touching the others:
+
+```rust
+use iced::Color;
+use iced_code_editor::{CodeEditor, VirtualText};
+
+let mut editor = CodeEditor::new("let total = 1;", "rs");
+
+// Draw `: u32` before the character at column 9
+editor.set_virtual_text("inlay-hints", vec![VirtualText {
+    line: 0,
+    column: 9,
+    text: ": u32".to_string(),
+    color: Color::from_rgb(0.5, 0.5, 0.5),
+}]);
+assert_eq!(editor.virtual_text("inlay-hints").len(), 1);
+
+// Remove this layer only
+editor.clear_virtual_text("inlay-hints");
+```
+
+- The text pushes the rest of the line to the right. A column at or past the end of the line draws it after the last character.
+- With line wrapping, a piece is never split: it moves to the next row with the character that follows it, or with the last character at the end of a line. A piece wider than a whole row extends past the wrap width.
+- Sticky scroll headers show the virtual text of the line they pin.
+- The cursor steps over it, and copy, `content()` and the LSP sync never see it.
+- Lines and columns are 0-based and count characters. The text must fit on one line.
+- Positions do not follow edits: replace the layer after a change. Until then, an item on a line past the end of the buffer is not drawn.
+
+Virtual text is **displayed by default** and can be hidden per editor. While hidden it takes no space, but the layers are still stored: showing it again displays the current layers at once.
+
+```rust
+// Hide virtual text
+editor.set_virtual_text_enabled(false);
+
+// Or use builder pattern during initialization
+let editor = CodeEditor::new("code", "rs")
+    .with_virtual_text_enabled(false);
+
+// Check current state
+if editor.virtual_text_enabled() {
+    println!("Virtual text is shown");
+}
+```
+
+### Range styles
+
+A range style recolors part of a line over the syntax highlighting, which suits LSP semantic tokens or highlighted references. Layers work as they do for virtual text. `scope_color` returns the color that the current theme gives a TextMate scope, so the ranges match the rest of the code:
+
+```rust
+use iced_code_editor::{CodeEditor, RangeStyle};
+
+let mut editor = CodeEditor::new("fn main() {}", "rs");
+
+if let Some(color) = editor.scope_color("entity.name.function") {
+    // Columns 3 to 7, end exclusive
+    editor.set_range_styles("semantic-tokens", vec![RangeStyle {
+        line: 0,
+        start: 3,
+        end: 7,
+        color,
+    }]);
+}
+
+// Remove this layer only
+editor.clear_range_styles("semantic-tokens");
+```
+
+- A style changes colors only, so the cursor, selection and wrapping are not affected.
+- Sticky scroll headers show the range styles of the line they pin.
+- Where styles overlap, layers later in name order win, then later styles within a layer.
+- `scope_color` returns `None` when the scope name is invalid, when the theme has no rule for the scope, or when the color would not stand out from the background.
+- Positions do not follow edits: replace the layer after a change. Until then, a range past the end of its line is cut there.
+
 ### Language Server Protocol (LSP)
 
-LSP support provides hover documentation, auto-completion, go-to-definition, and document formatting. It requires the `lsp-process` feature (not available on WASM):
+LSP support provides hover documentation, auto-completion, go-to-definition, document formatting, and diagnostics. It requires the `lsp-process` feature (not available on WASM):
 
 ```toml
 [dependencies]
-iced-code-editor = { version = "0.5", features = ["lsp-process"] }
+iced-code-editor = { version = "0.7", features = ["lsp-process"] }
 ```
 
 #### Enable/disable LSP on an editor
@@ -922,6 +1093,9 @@ overlay.show_hover(text);
 
 // On LspEvent::Completion
 overlay.set_completions(items, cursor_position);
+
+// On LspEvent::Diagnostics (see "Diagnostic underlines" below)
+editor.set_diagnostics(diagnostics);
 ```
 
 #### Formatting the document
@@ -947,6 +1121,99 @@ For *format on save*, send the request first and write the file once the edits
 have been applied. Give that wait a deadline: a server that never answers must
 not be able to swallow the save. The demo app does this with a two-second
 timeout, after which it writes the file unformatted.
+
+#### Diagnostic underlines
+
+The editor draws a wavy underline under each diagnostic range, colored by
+severity. The types are always available: the `lsp-process` feature is not
+required, so diagnostics can come from any source (a compiler, a linter, a
+server of your own).
+
+```rust
+use iced_code_editor::{Diagnostic, DiagnosticSeverity, LspPosition, LspRange};
+
+editor.set_diagnostics(vec![Diagnostic::new(
+    // Zero-based line, character columns; the end is exclusive.
+    LspRange {
+        start: LspPosition { line: 0, character: 4 },
+        end: LspPosition { line: 0, character: 8 },
+    },
+    DiagnosticSeverity::Error,
+    "cannot find value `name` in this scope",
+)
+// Optional: the tool that reported it
+.with_source("rustc")]);
+
+assert_eq!(editor.diagnostics().len(), 1);
+
+// Clear them
+editor.set_diagnostics(Vec::new());
+```
+
+Diagnostics are **enabled by default** and can be turned off per editor. While
+disabled, nothing is underlined and `diagnostics_at` returns nothing, but the
+list is still stored: enabling them again shows the current diagnostics at once,
+without waiting for the server to publish again.
+
+```rust
+// Hide diagnostics (underlines and hover messages)
+editor.set_diagnostics_enabled(false);
+
+// Or use builder pattern during initialization
+let editor = CodeEditor::new("code", "rs")
+    .with_diagnostics_enabled(false);
+
+// Check current state
+if editor.diagnostics_enabled() {
+    println!("Diagnostics are shown");
+}
+```
+
+- Columns count characters, not UTF-16 code units.
+- The list replaces the previous one, and the editor does not move the ranges
+  when the text is edited. Send a new list each time the source publishes one.
+- Underlines follow wrapped lines. An empty range underlines one character.
+- The colors come from `Style::diagnostic_error_color`,
+  `diagnostic_warning_color`, `diagnostic_information_color` and
+  `diagnostic_hint_color`. `theme::from_iced_theme` takes them from the danger,
+  warning, primary and secondary colors of the iced palette.
+
+With `LspProcessClient`, the server's `textDocument/publishDiagnostics`
+notifications arrive as `LspEvent::Diagnostics`, already converted to character
+columns. Route each one to the editor that has the document open:
+
+```rust
+// On LspEvent::Diagnostics { uri, diagnostics }
+for editor in &mut editors {
+    if editor.lsp_document_uri() == Some(uri.as_str()) {
+        editor.set_diagnostics(diagnostics.clone());
+    }
+}
+```
+
+Only documents opened through the client are reported. An empty list means the
+server cleared the document's diagnostics.
+
+To show the messages on hover, look up the diagnostics under the pointer and
+display them in your tooltip, for example above the server's hover text in the
+LSP overlay:
+
+```rust
+// On EditorMessage::MouseHover(point)
+if let Some(position) = editor.lsp_position_at_point(point) {
+    for diagnostic in editor.diagnostics_at(position) {
+        // `source` names the tool that reported it, e.g. "rustc" or "clippy"
+        let source = diagnostic.source.as_deref().unwrap_or("unknown");
+        println!("{:?} ({source}): {}", diagnostic.severity, diagnostic.message);
+    }
+}
+```
+
+`diagnostics_at` returns every diagnostic whose range covers the position, in
+the order they were set. `LspProcessClient` fills `message` and `source` from
+the server's diagnostic. The demo app shows them in the hover tooltip, even
+when no language server is attached, and adds the server's hover text below a
+separator when it arrives.
 
 #### Supported servers
 
@@ -988,6 +1255,7 @@ Each theme automatically provides:
 - Appropriate text selection colors
 - Themed cursor appearance
 - Custom scrollbar styling
+- Diagnostic underline colors per severity
 - Subtle current line highlighting
 
 The editor intelligently adapts colors from the Iced theme palette for optimal code readability.
@@ -1018,9 +1286,15 @@ A full-featured demo application is included in the `demo-app` directory, showca
 
 - File operations (open, save, save as)
 - Theme switching
+- Fold markers shown on gutter hover (`FoldMarkers::OnGutterHover`)
 - Modified state tracking
 - Clipboard operations
 - Full keyboard navigation
+- LSP integration: hover, completion, go-to-definition, format on save, and
+  diagnostic underlines whose messages and sources appear in the hover tooltip
+- Virtual text and range styles: pick the **Decorations** template to see inlay
+  hints and semantic colors that are replaced after each edit, and use the
+  **Show inlay hints** option to hide the hints
 
 Run it with:
 

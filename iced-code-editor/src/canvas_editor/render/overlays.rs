@@ -3,15 +3,15 @@
 
 use iced::mouse;
 use iced::widget::canvas;
+use std::ops::Range;
+
 use iced::{Color, Point, Rectangle, Size};
 
 use super::text::{RenderContext, calculate_segment_geometry};
 use super::wrapping::{VisualLine, WrappingCalculator};
 use crate::canvas_editor::features::vim::VimMode;
 use crate::canvas_editor::features::{bracket_match, search};
-use crate::canvas_editor::{
-    CodeEditor, measure_char_width, measure_text_width,
-};
+use crate::canvas_editor::{CodeEditor, measure_char_width};
 
 impl CodeEditor {
     /// Draws the background highlight for the current line.
@@ -73,6 +73,7 @@ impl CodeEditor {
             ctx.gutter_width + 5.0,
             ctx.full_char_width,
             ctx.char_width,
+            &self.virtual_text_widths(vl.logical_line),
         );
         let x_start = x_start - ctx.horizontal_scroll_offset;
         frame.fill_rectangle(
@@ -234,112 +235,28 @@ impl CodeEditor {
     /// * `ctx` - Rendering context containing visual lines and metrics
     /// * `start` - Selection start (line, col)
     /// * `end` - Selection end (line, col), must be >= start
+    /// * `window` - Visual line indices currently drawn
     fn draw_single_selection(
         &self,
         frame: &mut canvas::Frame,
         ctx: &RenderContext,
         start: (usize, usize),
         end: (usize, usize),
+        window: Range<usize>,
     ) {
         let selection_color = self.style.selection_color;
-
-        if start.0 == end.0 {
-            // Single line selection - need to handle wrapped segments
-            let start_visual = WrappingCalculator::logical_to_visual(
-                ctx.visual_lines,
-                start.0,
-                start.1,
-            );
-            let end_visual = WrappingCalculator::logical_to_visual(
-                ctx.visual_lines,
-                end.0,
-                end.1,
-            );
-
-            if let (Some(start_v), Some(end_v)) = (start_visual, end_visual) {
-                if start_v == end_v {
-                    // Selection within same visual line
-                    let vl = &ctx.visual_lines[start_v];
-                    self.fill_highlight_segment(
-                        frame,
-                        ctx,
-                        start_v,
-                        vl,
-                        (start.1, end.1),
-                        selection_color,
-                    );
-                } else {
-                    // Selection spans multiple visual lines (same logical line)
-                    for (v_idx, vl) in ctx
-                        .visual_lines
-                        .iter()
-                        .enumerate()
-                        .skip(start_v)
-                        .take(end_v - start_v + 1)
-                    {
-                        let sel_start_col = if v_idx == start_v {
-                            start.1
-                        } else {
-                            vl.start_col
-                        };
-                        let sel_end_col =
-                            if v_idx == end_v { end.1 } else { vl.end_col };
-
-                        self.fill_highlight_segment(
-                            frame,
-                            ctx,
-                            v_idx,
-                            vl,
-                            (sel_start_col, sel_end_col),
-                            selection_color,
-                        );
-                    }
-                }
-            }
-        } else {
-            // Multi-line selection
-            let start_visual = WrappingCalculator::logical_to_visual(
-                ctx.visual_lines,
-                start.0,
-                start.1,
-            );
-            let end_visual = WrappingCalculator::logical_to_visual(
-                ctx.visual_lines,
-                end.0,
-                end.1,
-            );
-
-            if let (Some(start_v), Some(end_v)) = (start_visual, end_visual) {
-                for (v_idx, vl) in ctx
-                    .visual_lines
-                    .iter()
-                    .enumerate()
-                    .skip(start_v)
-                    .take(end_v - start_v + 1)
-                {
-                    let sel_start_col =
-                        if vl.logical_line == start.0 && v_idx == start_v {
-                            start.1
-                        } else {
-                            vl.start_col
-                        };
-
-                    let sel_end_col =
-                        if vl.logical_line == end.0 && v_idx == end_v {
-                            end.1
-                        } else {
-                            vl.end_col
-                        };
-
-                    self.fill_highlight_segment(
-                        frame,
-                        ctx,
-                        v_idx,
-                        vl,
-                        (sel_start_col, sel_end_col),
-                        selection_color,
-                    );
-                }
+        for (v_idx, cols) in
+            selection_segments(ctx.visual_lines, start, end, window)
+        {
+            if let Some(vl) = ctx.visual_lines.get(v_idx) {
+                self.fill_highlight_segment(
+                    frame,
+                    ctx,
+                    v_idx,
+                    vl,
+                    cols,
+                    selection_color,
+                );
             }
         }
     }
@@ -394,16 +311,96 @@ impl CodeEditor {
     ///
     /// * `frame` - The canvas frame to draw on
     /// * `ctx` - Rendering context containing visual lines and metrics
+    /// * `window` - Visual line indices currently drawn
     pub(super) fn draw_selection_highlight(
         &self,
         frame: &mut canvas::Frame,
         ctx: &RenderContext,
+        window: Range<usize>,
     ) {
         for cursor in self.cursors.iter() {
             if let Some((start, end)) = cursor.selection_range()
                 && start != end
             {
-                self.draw_single_selection(frame, ctx, start, end);
+                self.draw_single_selection(
+                    frame,
+                    ctx,
+                    start,
+                    end,
+                    window.clone(),
+                );
+            }
+        }
+    }
+
+    /// Draws wavy underlines for diagnostics on the visible visual lines.
+    pub(super) fn draw_diagnostics(
+        &self,
+        frame: &mut canvas::Frame,
+        ctx: &RenderContext,
+        start_visual_idx: usize,
+        end_visual_idx: usize,
+    ) {
+        use crate::canvas_editor::diagnostics::diagnostic_segment;
+        use crate::canvas_editor::lsp::DiagnosticSeverity;
+
+        if !self.diagnostics_enabled {
+            return;
+        }
+
+        for diagnostic in &self.diagnostics {
+            let color = match diagnostic.severity {
+                DiagnosticSeverity::Error => self.style.diagnostic_error_color,
+                DiagnosticSeverity::Warning => {
+                    self.style.diagnostic_warning_color
+                }
+                DiagnosticSeverity::Information => {
+                    self.style.diagnostic_information_color
+                }
+                DiagnosticSeverity::Hint => self.style.diagnostic_hint_color,
+            };
+
+            for (idx, visual_line) in ctx
+                .visual_lines
+                .iter()
+                .enumerate()
+                .skip(start_visual_idx)
+                .take(end_visual_idx.saturating_sub(start_visual_idx))
+            {
+                let Some((start_col, end_col)) =
+                    diagnostic_segment(visual_line, diagnostic)
+                else {
+                    continue;
+                };
+                let line_content = self.buffer.line(visual_line.logical_line);
+                let (x, width) = calculate_segment_geometry(
+                    line_content,
+                    visual_line.start_col,
+                    start_col,
+                    end_col,
+                    ctx.gutter_width + 5.0 - ctx.horizontal_scroll_offset,
+                    ctx.full_char_width,
+                    ctx.char_width,
+                    &self.virtual_text_widths(visual_line.logical_line),
+                );
+                let width = width.max(ctx.char_width);
+                let baseline =
+                    idx as f32 * ctx.line_height + ctx.line_height - 2.0;
+                let steps = (width / 2.0).ceil() as usize;
+                let path = canvas::Path::new(|builder| {
+                    builder.move_to(Point::new(x, baseline));
+                    for step in 1..=steps {
+                        let px = x + width * step as f32 / steps as f32;
+                        let py = baseline
+                            + (step as f32 * std::f32::consts::FRAC_PI_2).sin()
+                                * 1.25;
+                        builder.line_to(Point::new(px, py));
+                    }
+                });
+                frame.stroke(
+                    &path,
+                    canvas::Stroke::default().with_color(color).with_width(1.0),
+                );
             }
         }
     }
@@ -419,164 +416,42 @@ impl CodeEditor {
         frame: &mut canvas::Frame,
         ctx: &RenderContext,
     ) {
-        // Cursor drawing logic (only when the editor has focus)
-        // -------------------------------------------------------------------------
-        // Core notes:
-        // 1. Choose the drawing path based on whether IME preedit is present.
-        // 2. Require both `is_focused()` (Iced focus) and `has_canvas_focus()` (internal focus)
-        //    so the cursor is drawn only in the active editor, avoiding multiple cursors.
-        // 3. Use `WrappingCalculator` to map logical (line, col) to visual (x, y)
-        //    for correct cursor positioning with line wrapping.
-        // -------------------------------------------------------------------------
-        if self.show_cursor
-            && self.cursor_visible
-            && self.has_focus()
-            && self.ime_preedit.is_some()
-        {
-            // [Branch A] IME preedit rendering mode
-            // ---------------------------------------------------------------------
-            // When the user is composing with an IME (e.g. pinyin before commit),
-            // draw a preedit region instead of the normal caret, including:
-            // - preedit background (highlighting the composing text)
-            // - preedit text content (preedit.content)
-            // - preedit selection (underline or selection background)
-            // - preedit caret
-            // ---------------------------------------------------------------------
-            if let Some(cursor_visual) = WrappingCalculator::logical_to_visual(
-                ctx.visual_lines,
-                self.cursors.primary_position().0,
-                self.cursors.primary_position().1,
-            ) {
-                let vl = &ctx.visual_lines[cursor_visual];
-                let line_content = self.buffer.line(vl.logical_line);
+        if !self.show_cursor || !self.cursor_visible || !self.has_focus() {
+            return;
+        }
 
-                // Compute the preedit region start X
-                // Use calculate_segment_geometry to ensure correct CJK width handling
-                let (cursor_x_content, _) = calculate_segment_geometry(
-                    line_content,
-                    vl.start_col,
-                    self.cursors.primary_position().1,
-                    self.cursors.primary_position().1,
-                    ctx.gutter_width + 5.0,
-                    ctx.full_char_width,
-                    ctx.char_width,
+        if let Some(((line, col), preedit)) = self.active_ime_preedit() {
+            if let Some(range) = &preedit.selection
+                && let Some(row) = WrappingCalculator::logical_to_visual(
+                    ctx.visual_lines,
+                    line,
+                    col,
+                )
+            {
+                let start_x = self.caret_content_x(&ctx.visual_lines[row], col)
+                    - ctx.horizontal_scroll_offset;
+                let offset =
+                    self.measure_text_width(&preedit.content[..range.end]);
+                frame.fill_rectangle(
+                    Point::new(
+                        start_x + offset,
+                        row as f32 * ctx.line_height + 2.0,
+                    ),
+                    Size::new(2.0, ctx.line_height - 4.0),
+                    self.style.text_color,
                 );
-                let cursor_x = cursor_x_content - ctx.horizontal_scroll_offset;
-                let cursor_y = cursor_visual as f32 * ctx.line_height;
-
-                if let Some(preedit) = self.ime_preedit.as_ref() {
-                    let preedit_width = measure_text_width(
-                        &preedit.content,
-                        ctx.full_char_width,
-                        ctx.char_width,
-                    );
-
-                    // 1. Draw preedit background (light translucent)
-                    // This indicates the text is not committed yet
-                    frame.fill_rectangle(
-                        Point::new(cursor_x, cursor_y + 2.0),
-                        Size::new(preedit_width, ctx.line_height - 4.0),
-                        self.style.ime_preedit_background_color,
-                    );
-
-                    // 2. Draw preedit selection (if any)
-                    // IME may mark a selection inside preedit text (e.g. segmentation)
-                    // The range uses UTF-8 byte indices, so slices must be safe
-                    if let Some(range) = preedit.selection.as_ref()
-                        && range.start != range.end
-                    {
-                        // Validate indices before slicing to prevent panic
-                        if let Some((start, end)) = validate_selection_indices(
-                            &preedit.content,
-                            range.start,
-                            range.end,
-                        ) {
-                            let selected_prefix = &preedit.content[..start];
-                            let selected_text = &preedit.content[start..end];
-
-                            let selection_x = cursor_x
-                                + measure_text_width(
-                                    selected_prefix,
-                                    ctx.full_char_width,
-                                    ctx.char_width,
-                                );
-                            let selection_w = measure_text_width(
-                                selected_text,
-                                ctx.full_char_width,
-                                ctx.char_width,
-                            );
-
-                            frame.fill_rectangle(
-                                Point::new(selection_x, cursor_y + 2.0),
-                                Size::new(selection_w, ctx.line_height - 4.0),
-                                self.style.selection_color,
-                            );
-                        }
-                    }
-
-                    // 3. Draw preedit text itself
-                    // Use the same bounded layout and Unicode font fallback
-                    // as committed text. The default canvas text width is
-                    // infinite, which can overflow cosmic-text's glyph cache.
-                    super::text::draw_text_runs(
-                        frame,
-                        &preedit.content,
-                        Point::new(cursor_x, cursor_y + 2.0),
-                        self.style.text_color,
-                        ctx,
-                    );
-
-                    // 4. Draw bottom underline (IME state indicator)
-                    frame.fill_rectangle(
-                        Point::new(cursor_x, cursor_y + ctx.line_height - 3.0),
-                        Size::new(preedit_width, 1.0),
-                        self.style.text_color,
-                    );
-
-                    // 5. Draw preedit caret
-                    // If IME provides a caret position (usually selection end), draw a thin bar
-                    if let Some(range) = preedit.selection.as_ref() {
-                        let caret_end = range.end.min(preedit.content.len());
-
-                        // Validate caret position to avoid panic on invalid UTF-8 boundary
-                        if caret_end <= preedit.content.len()
-                            && preedit.content.is_char_boundary(caret_end)
-                        {
-                            let caret_prefix = &preedit.content[..caret_end];
-                            let caret_x = cursor_x
-                                + measure_text_width(
-                                    caret_prefix,
-                                    ctx.full_char_width,
-                                    ctx.char_width,
-                                );
-
-                            frame.fill_rectangle(
-                                Point::new(caret_x, cursor_y + 2.0),
-                                Size::new(2.0, ctx.line_height - 4.0),
-                                self.style.text_color,
-                            );
-                        }
-                    }
-                }
             }
-        } else if self.show_cursor && self.cursor_visible && self.has_focus() {
-            // [Branch B] Normal caret rendering mode
-            // ---------------------------------------------------------------------
-            // Vim mode is single-cursor and Visual selections use an inclusive
-            // active position that differs from the editor's half-open cursor.
-            // Standard editing continues to render every cursor in the set.
-            // ---------------------------------------------------------------------
-            if self.vim_enabled {
-                let position = self
-                    .vim_state
-                    .visual_positions()
-                    .map(|(_, active)| active)
-                    .unwrap_or_else(|| self.cursors.primary_position());
-                self.draw_single_caret(frame, ctx, position);
-            } else {
-                for cursor in self.cursors.iter() {
-                    self.draw_single_caret(frame, ctx, cursor.position);
-                }
+        } else if self.vim_enabled {
+            // Vim visual selections use an inclusive active position.
+            let position = self
+                .vim_state
+                .visual_positions()
+                .map(|(_, active)| active)
+                .unwrap_or_else(|| self.cursors.primary_position());
+            self.draw_single_caret(frame, ctx, position);
+        } else {
+            for cursor in self.cursors.iter() {
+                self.draw_single_caret(frame, ctx, cursor.position);
             }
         }
     }
@@ -641,6 +516,7 @@ impl CodeEditor {
                 ctx.gutter_width + 5.0,
                 ctx.full_char_width,
                 ctx.char_width,
+                &self.virtual_text_widths(vl.logical_line),
             );
             let cursor_x = cursor_x_content - ctx.horizontal_scroll_offset;
             let cursor_y = cursor_visual as f32 * ctx.line_height;
@@ -715,6 +591,7 @@ impl CodeEditor {
                                 - ctx.horizontal_scroll_offset,
                             ctx.full_char_width,
                             ctx.char_width,
+                            &self.virtual_text_widths(line),
                         );
 
                         let y = idx as f32 * ctx.line_height + ctx.line_height; // Underline at bottom
@@ -740,47 +617,113 @@ impl CodeEditor {
     }
 }
 
-/// Validates that the selection indices fall on valid UTF-8 character boundaries
-/// to prevent panics during string slicing.
+/// Lists the visual-line segments covered by a selection.
+///
+/// Each item is a visual line index paired with the column range to fill on
+/// it. Only rows inside `window` are produced: selecting all of a large
+/// document must not queue one rectangle per selected line every frame (the
+/// overlay layer redraws on each caret blink), when only the visible rows can
+/// be seen.
 ///
 /// # Arguments
 ///
-/// * `content` - The string content to check against
-/// * `start` - The start byte index
-/// * `end` - The end byte index
+/// * `visual_lines` - The wrapped visual lines of the document
+/// * `start` - Selection start (line, col)
+/// * `end` - Selection end (line, col), must be >= start
+/// * `window` - Visual line indices currently drawn
 ///
 /// # Returns
 ///
-/// `Some((start, end))` if indices are valid, `None` otherwise.
-fn validate_selection_indices(
-    content: &str,
-    start: usize,
-    end: usize,
-) -> Option<(usize, usize)> {
-    let len = content.len();
-    // Clamp indices to content length
-    let start = start.min(len);
-    let end = end.min(len);
-
-    // Ensure start is not greater than end
-    if start > end {
-        return None;
-    }
-
-    // Verify that indices fall on valid UTF-8 character boundaries
-    if content.is_char_boundary(start) && content.is_char_boundary(end) {
-        Some((start, end))
-    } else {
-        None
-    }
+/// The `(visual_index, (start_col, end_col))` segments to highlight, in order.
+fn selection_segments(
+    visual_lines: &[VisualLine],
+    start: (usize, usize),
+    end: (usize, usize),
+    window: Range<usize>,
+) -> impl Iterator<Item = (usize, (usize, usize))> + '_ {
+    let start_v =
+        WrappingCalculator::logical_to_visual(visual_lines, start.0, start.1);
+    let end_v =
+        WrappingCalculator::logical_to_visual(visual_lines, end.0, end.1);
+    let rows = match (start_v, end_v) {
+        (Some(first), Some(last)) => {
+            first.max(window.start)..last.saturating_add(1).min(window.end)
+        }
+        _ => 0..0,
+    };
+    rows.filter_map(move |v_idx| {
+        let vl = visual_lines.get(v_idx)?;
+        let from = if Some(v_idx) == start_v { start.1 } else { vl.start_col };
+        let to = if Some(v_idx) == end_v { end.1 } else { vl.end_col };
+        Some((v_idx, (from, to)))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::rc::Rc;
 
     use super::*;
     use crate::canvas_editor::compare_floats;
+
+    /// Builds an unwrapped editor of `lines` numbered lines and returns its
+    /// visual lines.
+    fn visual_lines_of(lines: usize) -> (CodeEditor, Rc<Vec<VisualLine>>) {
+        let text = (0..lines)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let editor = CodeEditor::new(&text, "txt");
+        let visual_lines = editor.visual_lines_cached(800.0);
+        (editor, visual_lines)
+    }
+
+    #[test]
+    fn test_select_all_draws_only_the_visible_window() {
+        let (editor, visual_lines) = visual_lines_of(90_000);
+        let last = editor.buffer.line_count() - 1;
+        let end = (last, editor.buffer.line_len(last));
+
+        let segments: Vec<_> =
+            selection_segments(&visual_lines, (0, 0), end, 1_000..1_040)
+                .collect();
+
+        assert_eq!(
+            segments.len(),
+            40,
+            "a 90k-line selection must queue one rectangle per visible row"
+        );
+        assert_eq!(segments.first().map(|s| s.0), Some(1_000));
+        assert_eq!(segments.last().map(|s| s.0), Some(1_039));
+    }
+
+    #[test]
+    fn test_selection_segments_keep_partial_first_and_last_rows() {
+        let (_, visual_lines) = visual_lines_of(5);
+
+        let segments: Vec<_> =
+            selection_segments(&visual_lines, (1, 2), (3, 4), 0..5).collect();
+
+        // "line 1".."line 3": from col 2 on the first row, whole middle row,
+        // up to col 4 on the last row.
+        assert_eq!(segments, vec![(1, (2, 6)), (2, (0, 6)), (3, (0, 4))]);
+    }
+
+    #[test]
+    fn test_selection_segments_outside_the_window_draw_nothing() {
+        let (_, visual_lines) = visual_lines_of(100);
+
+        assert_eq!(
+            selection_segments(&visual_lines, (0, 0), (5, 2), 50..60).count(),
+            0
+        );
+        // A window that clips both ends keeps only the overlap.
+        let segments: Vec<_> =
+            selection_segments(&visual_lines, (10, 1), (20, 3), 15..18)
+                .collect();
+        assert_eq!(segments, vec![(15, (0, 7)), (16, (0, 7)), (17, (0, 7))]);
+    }
 
     #[test]
     fn test_vim_cursor_rendering_insert_uses_bar() {
@@ -831,31 +774,5 @@ mod tests {
             Ordering::Equal
         );
         assert!(size.width > 2.0);
-    }
-
-    #[test]
-    fn test_validate_selection_indices() {
-        // Test valid ASCII indices
-        let content = "Hello";
-        assert_eq!(validate_selection_indices(content, 0, 5), Some((0, 5)));
-        assert_eq!(validate_selection_indices(content, 1, 3), Some((1, 3)));
-
-        // Test valid multi-byte indices (Chinese "你好")
-        // "你" is 3 bytes (0-3), "好" is 3 bytes (3-6)
-        let content = "你好";
-        assert_eq!(validate_selection_indices(content, 0, 6), Some((0, 6)));
-        assert_eq!(validate_selection_indices(content, 0, 3), Some((0, 3)));
-        assert_eq!(validate_selection_indices(content, 3, 6), Some((3, 6)));
-
-        // Test invalid indices (splitting multi-byte char)
-        assert_eq!(validate_selection_indices(content, 1, 3), None); // Split first char
-        assert_eq!(validate_selection_indices(content, 0, 4), None); // Split second char
-
-        // Test out of bounds (should be clamped if on boundary, but here len is 6)
-        // If we pass start=0, end=100 -> clamped to 0, 6. 6 is boundary.
-        assert_eq!(validate_selection_indices(content, 0, 100), Some((0, 6)));
-
-        // Test inverted range
-        assert_eq!(validate_selection_indices(content, 3, 0), None);
     }
 }

@@ -25,9 +25,9 @@ use iced::widget::Id;
 use iced::widget::operation::scroll_to;
 use iced::widget::scrollable;
 use iced_code_editor::{
-    ArrowDirection, LspDocument, LspEvent, LspLanguage, LspPosition,
-    LspProcessClient, Message as EditorMessage, lsp_language_for_extension,
-    lsp_language_for_path,
+    ArrowDirection, Diagnostic, DiagnosticSeverity, LspDocument, LspEvent,
+    LspLanguage, LspPosition, LspProcessClient, Message as EditorMessage,
+    lsp_language_for_extension, lsp_language_for_path,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -48,7 +48,8 @@ fn lsp_language_for_template(template: Template) -> Option<LspLanguage> {
         Template::Empty
         | Template::HelloWorld
         | Template::Fibonacci
-        | Template::Factorial => "lua",
+        | Template::Factorial
+        | Template::Decorations => "lua",
     })
 }
 
@@ -59,6 +60,9 @@ pub(super) struct LspHoverPending {
     pub(super) editor_id: EditorId,
     /// The position in the document where the hover was requested
     pub(super) position: LspPosition,
+    /// The exact position under the pointer, used to find the diagnostics
+    /// there (`position` is the start of the word)
+    pub(super) pointer_position: Option<LspPosition>,
     /// The screen coordinates where the hover tooltip should appear
     pub(super) point: Point,
     /// The time when this hover request should be executed (after delay)
@@ -88,6 +92,82 @@ fn virtual_uri_for_template(editor_id: EditorId, template: Template) -> String {
         name = "untitled".to_string();
     }
     format!("untitled://{}/{}.lua", editor_id_label(editor_id), name)
+}
+
+/// Formats the diagnostics under the pointer as Markdown for the hover
+/// tooltip, one paragraph per diagnostic with its severity in bold, followed
+/// by its source in parentheses when the diagnostic names one
+/// (`**Warning** (clippy): message`).
+///
+/// Returns `None` when there is nothing to show.
+fn diagnostics_hover_markdown(diagnostics: &[&Diagnostic]) -> Option<String> {
+    let paragraphs: Vec<String> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let label = match diagnostic.severity {
+                DiagnosticSeverity::Error => "Error",
+                DiagnosticSeverity::Warning => "Warning",
+                DiagnosticSeverity::Information => "Info",
+                DiagnosticSeverity::Hint => "Hint",
+            };
+            let heading = match diagnostic.source.as_deref().map(str::trim) {
+                Some(source) if !source.is_empty() => {
+                    format!("**{label}** ({source})")
+                }
+                _ => format!("**{label}**"),
+            };
+            let message = diagnostic.message.trim();
+            if message.is_empty() {
+                heading
+            } else {
+                format!("{heading}: {message}")
+            }
+        })
+        .collect();
+    (!paragraphs.is_empty()).then(|| paragraphs.join("\n\n"))
+}
+
+/// Joins the diagnostics Markdown and the server's hover text, diagnostics
+/// first, separated by a horizontal rule. Either part may be missing.
+fn combine_hover_text(diagnostics: Option<&str>, hover: &str) -> String {
+    let hover = hover.trim();
+    match diagnostics {
+        Some(diagnostics) if hover.is_empty() => diagnostics.to_string(),
+        Some(diagnostics) => format!("{diagnostics}\n\n---\n\n{hover}"),
+        None => hover.to_string(),
+    }
+}
+
+/// Files whose presence marks the root of a project, for every language the
+/// demo starts a server for. The nearest one wins: in a Cargo workspace that is
+/// the member crate, and `rust-analyzer` resolves the workspace from there.
+const PROJECT_ROOT_MARKERS: [&str; 7] = [
+    "Cargo.toml",
+    "package.json",
+    "tsconfig.json",
+    "pyproject.toml",
+    "setup.py",
+    "go.mod",
+    ".luarc.json",
+];
+
+/// Finds the project root of `dir`: the nearest ancestor (or `dir` itself)
+/// holding a [`PROJECT_ROOT_MARKERS`] file, else the nearest one holding a
+/// `.git` entry. Returns `None` when neither exists.
+///
+/// A server started at a file's own directory (`src/`) cannot find the
+/// project manifest above it, which leaves it without the build information
+/// its diagnostics need.
+fn find_project_root(dir: &Path) -> Option<PathBuf> {
+    let has_marker = |candidate: &Path| {
+        PROJECT_ROOT_MARKERS.iter().any(|m| candidate.join(m).is_file())
+    };
+    dir.ancestors()
+        .find(|candidate| has_marker(candidate))
+        .or_else(|| {
+            dir.ancestors().find(|candidate| candidate.join(".git").exists())
+        })
+        .map(Path::to_path_buf)
 }
 
 /// Converts a filesystem path to a `file://` URI.
@@ -229,12 +309,18 @@ impl DemoApp {
     pub(super) fn detach_lsp_for_editor(&mut self, editor_id: EditorId) {
         if let Some(editor) = self.get_editor(editor_id) {
             editor.detach_lsp();
+            // The server that published them no longer tracks this document.
+            editor.set_diagnostics(Vec::new());
         }
         self.set_lsp_server_for_editor(editor_id, None);
     }
 
-    /// Determines the root URI for LSP based on a path hint
-    /// Falls back to current working directory if the path is not within it
+    /// Determines the root URI for LSP based on a path hint.
+    ///
+    /// The project root of the hint's directory (see [`find_project_root`])
+    /// comes first. Without one, a directory inside the current working
+    /// directory maps to it, and any other directory is used as is. Without a
+    /// hint, the current working directory is the root.
     pub(super) fn lsp_root_uri_for_path(
         root_hint: Option<&Path>,
     ) -> Option<String> {
@@ -248,7 +334,9 @@ impl DemoApp {
                 }
             })
             .map(|hint_dir| {
-                if let Some(cwd) = &cwd
+                if let Some(root) = find_project_root(&hint_dir) {
+                    root
+                } else if let Some(cwd) = &cwd
                     && hint_dir.starts_with(cwd)
                 {
                     cwd.clone()
@@ -336,6 +424,9 @@ impl DemoApp {
         // If the correct LSP server is already attached, just open a new document
         if self.lsp_server_for_editor(editor_id) == Some(language.server_key) {
             if let Some(editor) = self.get_editor(editor_id) {
+                // The previous document's diagnostics do not apply to the new
+                // one; the server publishes its own after `didOpen`.
+                editor.set_diagnostics(Vec::new());
                 editor.lsp_open_document(LspDocument::new(
                     uri,
                     language.language_id,
@@ -413,11 +504,14 @@ impl DemoApp {
         }
 
         // Find the text position at the mouse point
-        let anchor =
+        let (anchor, pointer_position) =
             if let Some(tab) = self.tabs.iter().find(|t| t.id == editor_id) {
-                tab.editor.lsp_hover_anchor_at_point(point)
+                (
+                    tab.editor.lsp_hover_anchor_at_point(point),
+                    tab.editor.lsp_position_at_point(point),
+                )
             } else {
-                None
+                (None, None)
             };
 
         let Some((position, anchor_point)) = anchor else {
@@ -451,6 +545,7 @@ impl DemoApp {
         self.lsp_hover_pending = Some(LspHoverPending {
             editor_id,
             position,
+            pointer_position,
             point: anchor_point,
             ready_at: Instant::now()
                 + Duration::from_millis(LSP_HOVER_REQUEST_DELAY_MS),
@@ -472,17 +567,33 @@ impl DemoApp {
         // Process pending hover request if the delay has passed
         if let Some(pending) = self.lsp_hover_pending.take() {
             if now >= pending.ready_at {
-                // Send hover request to the LSP server
-                let request_sent = if let Some(tab) =
+                // Collect the diagnostics under the pointer, then send the
+                // hover request to the LSP server
+                let (diagnostics, request_sent) = if let Some(tab) =
                     self.tabs.iter_mut().find(|t| t.id == pending.editor_id)
                 {
+                    let diagnostics =
+                        pending.pointer_position.and_then(|position| {
+                            diagnostics_hover_markdown(
+                                &tab.editor.diagnostics_at(position),
+                            )
+                        });
                     tab.editor.lsp_flush_pending_changes();
-                    tab.editor.lsp_request_hover_at_position(pending.position)
+                    let sent = tab
+                        .editor
+                        .lsp_request_hover_at_position(pending.position);
+                    (diagnostics, sent)
                 } else {
-                    false
+                    (None, false)
                 };
 
-                if request_sent {
+                self.lsp_hover_diagnostics = diagnostics;
+                if let Some(text) = &self.lsp_hover_diagnostics {
+                    // Shown at once: the server's text joins it on reply.
+                    self.lsp_overlay.set_hover_position(pending.point);
+                    self.lsp_overlay.show_hover(text.clone());
+                    self.lsp_overlay_editor = Some(pending.editor_id);
+                } else if request_sent {
                     self.lsp_overlay.set_hover_position(pending.point);
                     self.lsp_overlay_editor = Some(pending.editor_id);
                 } else {
@@ -509,6 +620,7 @@ impl DemoApp {
         self.lsp_hover_anchor = None;
         self.lsp_hover_pending = None;
         self.lsp_hover_hide_deadline = None;
+        self.lsp_hover_diagnostics = None;
 
         // Only clear overlay editor if completion is not visible
         if !self.lsp_overlay.completion_visible {
@@ -651,6 +763,23 @@ impl DemoApp {
         Task::none()
     }
 
+    /// Passes published diagnostics to every editor whose LSP document is
+    /// `uri`.
+    ///
+    /// Diagnostics for a document no tab shows are ignored: the server keeps
+    /// publishing for documents that were closed in the meantime.
+    fn apply_lsp_diagnostics(
+        &mut self,
+        uri: &str,
+        diagnostics: &[iced_code_editor::Diagnostic],
+    ) {
+        for tab in &mut self.tabs {
+            if tab.editor.lsp_document_uri() == Some(uri) {
+                tab.editor.set_diagnostics(diagnostics.to_vec());
+            }
+        }
+    }
+
     /// Drains and processes pending LSP events from the event channel.
     ///
     /// Handles hover responses and completion items from the LSP server, up to
@@ -675,7 +804,11 @@ impl DemoApp {
                 Ok(event) => match event {
                     // Handle hover response from LSP server
                     LspEvent::Hover { text } => {
-                        if text.trim().is_empty() {
+                        let text = combine_hover_text(
+                            self.lsp_hover_diagnostics.as_deref(),
+                            &text,
+                        );
+                        if text.is_empty() {
                             self.clear_lsp_hover();
                         } else {
                             self.lsp_overlay.show_hover(text);
@@ -717,6 +850,10 @@ impl DemoApp {
                     // Handle formatting edits from LSP server
                     LspEvent::Formatting { uri, edits } => {
                         formatting.push((uri, edits));
+                    }
+                    // Underline the diagnostics in the editor showing `uri`
+                    LspEvent::Diagnostics { uri, diagnostics } => {
+                        self.apply_lsp_diagnostics(&uri, &diagnostics);
                     }
                     // Handle progress notification from LSP server
                     LspEvent::Progress {
@@ -791,6 +928,60 @@ mod tests {
     // existing per-test allows in `history.rs`/`command.rs`.
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// A fresh, empty directory under the system temp dir, unique to `name`.
+    #[allow(clippy::unwrap_used)]
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("demo-app-root-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_find_project_root_picks_the_nearest_manifest() {
+        let workspace = scratch_dir("manifest");
+        let src = workspace.join("member/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(workspace.join("Cargo.toml"), "").unwrap();
+        std::fs::write(workspace.join("member/Cargo.toml"), "").unwrap();
+
+        assert_eq!(find_project_root(&src), Some(workspace.join("member")));
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_find_project_root_falls_back_to_the_git_directory() {
+        let repo = scratch_dir("git");
+        let nested = repo.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        assert_eq!(find_project_root(&nested), Some(repo.clone()));
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_lsp_root_uri_for_path_uses_the_project_root_of_a_file() {
+        let project = scratch_dir("uri");
+        let file = project.join("src/main.rs");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        std::fs::write(&file, "fn main() {}").unwrap();
+
+        assert_eq!(
+            DemoApp::lsp_root_uri_for_path(Some(&file)),
+            Some(path_to_file_uri(&project))
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
+    }
 
     #[test]
     fn test_file_uri_round_trip() {
@@ -982,6 +1173,187 @@ mod tests {
         assert!(app.lsp_hover_anchor.is_none());
     }
 
+    /// An LSP client that ignores every call, to give an editor a document.
+    struct NullLspClient;
+
+    impl iced_code_editor::LspClient for NullLspClient {}
+
+    /// A one-character error diagnostic at the start of line 0.
+    fn error_at_start() -> Diagnostic {
+        Diagnostic::new(
+            iced_code_editor::LspRange {
+                start: LspPosition { line: 0, character: 0 },
+                end: LspPosition { line: 0, character: 1 },
+            },
+            DiagnosticSeverity::Error,
+            "expected item",
+        )
+    }
+
+    #[test]
+    fn test_diagnostics_hover_markdown_labels_each_severity() {
+        let warning = Diagnostic::new(
+            error_at_start().range,
+            DiagnosticSeverity::Warning,
+            "  unused  ",
+        );
+        let hint = Diagnostic::new(
+            error_at_start().range,
+            DiagnosticSeverity::Hint,
+            "",
+        );
+        let error = error_at_start();
+
+        assert_eq!(
+            diagnostics_hover_markdown(&[&error, &warning, &hint]).as_deref(),
+            Some("**Error**: expected item\n\n**Warning**: unused\n\n**Hint**")
+        );
+        assert_eq!(diagnostics_hover_markdown(&[]), None);
+    }
+
+    #[test]
+    fn test_diagnostics_hover_markdown_shows_the_source() {
+        let clippy = Diagnostic::new(
+            error_at_start().range,
+            DiagnosticSeverity::Warning,
+            "redundant clone",
+        )
+        .with_source("clippy");
+        let blank_source = error_at_start().with_source("  ");
+        let no_message = Diagnostic::new(
+            error_at_start().range,
+            DiagnosticSeverity::Hint,
+            "",
+        )
+        .with_source("rustc");
+
+        assert_eq!(
+            diagnostics_hover_markdown(&[&clippy, &blank_source, &no_message])
+                .as_deref(),
+            Some(
+                "**Warning** (clippy): redundant clone\n\n\
+                 **Error**: expected item\n\n\
+                 **Hint** (rustc)"
+            )
+        );
+    }
+
+    #[test]
+    fn test_combine_hover_text_puts_diagnostics_first() {
+        assert_eq!(
+            combine_hover_text(Some("**Error**: x"), "fn main()"),
+            "**Error**: x\n\n---\n\nfn main()"
+        );
+        assert_eq!(
+            combine_hover_text(Some("**Error**: x"), "  "),
+            "**Error**: x"
+        );
+        assert_eq!(combine_hover_text(None, " docs "), "docs");
+        assert_eq!(combine_hover_text(None, ""), "");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_process_lsp_hover_timers_shows_diagnostics_without_a_server() {
+        let (mut app, _) = DemoApp::new();
+        let editor_id = app.active_tab_id;
+        let position = LspPosition { line: 0, character: 0 };
+        let tab = app.tabs.iter_mut().find(|tab| tab.id == editor_id).unwrap();
+        tab.editor.set_diagnostics(vec![error_at_start()]);
+        app.lsp_hover_anchor = Some((editor_id, position));
+        app.lsp_hover_pending = Some(LspHoverPending {
+            editor_id,
+            position,
+            pointer_position: Some(position),
+            point: Point::new(10.0, 10.0),
+            ready_at: Instant::now() - Duration::from_millis(1),
+        });
+
+        app.process_lsp_hover_timers();
+
+        assert!(app.lsp_overlay.hover_visible);
+        assert_eq!(
+            app.lsp_overlay.hover_text.as_deref(),
+            Some("**Error**: expected item")
+        );
+        assert_eq!(app.lsp_overlay_editor, Some(editor_id));
+        // The anchor stays, so hovering the same word does not re-trigger.
+        assert!(app.lsp_hover_anchor.is_some());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_drain_lsp_events_hover_joins_pending_diagnostics() {
+        let (mut app, _) = DemoApp::new();
+        app.lsp_hover_diagnostics =
+            Some("**Error**: expected item".to_string());
+        let (tx, rx) = mpsc::channel();
+        app.lsp_events = Some(rx);
+        tx.send(LspEvent::Hover { text: String::new() }).unwrap();
+        tx.send(LspEvent::Hover { text: "fn main()".to_string() }).unwrap();
+
+        let _ = app.drain_lsp_events();
+
+        assert!(app.lsp_overlay.hover_visible);
+        assert_eq!(
+            app.lsp_overlay.hover_text.as_deref(),
+            Some("**Error**: expected item\n\n---\n\nfn main()")
+        );
+    }
+
+    #[test]
+    fn test_clear_lsp_hover_forgets_diagnostics() {
+        let (mut app, _) = DemoApp::new();
+        app.lsp_hover_diagnostics = Some("**Error**: x".to_string());
+
+        app.clear_lsp_hover();
+
+        assert!(app.lsp_hover_diagnostics.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_drain_lsp_events_diagnostics_reach_the_matching_editor() {
+        let (mut app, _) = DemoApp::new();
+        let active = app.active_tab_id;
+        let tab = app.tabs.iter_mut().find(|tab| tab.id == active).unwrap();
+        tab.editor.attach_lsp(
+            Box::new(NullLspClient),
+            LspDocument::new("file:///tmp/main.rs", "rust"),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.lsp_events = Some(rx);
+        tx.send(LspEvent::Diagnostics {
+            uri: "file:///tmp/other.rs".to_string(),
+            diagnostics: vec![error_at_start()],
+        })
+        .unwrap();
+        tx.send(LspEvent::Diagnostics {
+            uri: "file:///tmp/main.rs".to_string(),
+            diagnostics: vec![error_at_start()],
+        })
+        .unwrap();
+
+        let _ = app.drain_lsp_events();
+
+        let tab = app.tabs.iter().find(|tab| tab.id == active).unwrap();
+        assert_eq!(tab.editor.diagnostics(), &[error_at_start()]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_detach_lsp_for_editor_clears_diagnostics() {
+        let (mut app, _) = DemoApp::new();
+        let active = app.active_tab_id;
+        let tab = app.tabs.iter_mut().find(|tab| tab.id == active).unwrap();
+        tab.editor.set_diagnostics(vec![error_at_start()]);
+
+        app.detach_lsp_for_editor(active);
+
+        let tab = app.tabs.iter().find(|tab| tab.id == active).unwrap();
+        assert!(tab.editor.diagnostics().is_empty());
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn test_drain_lsp_events_completion_shows_overlay() {
@@ -1113,6 +1485,7 @@ mod tests {
         app.lsp_hover_pending = Some(LspHoverPending {
             editor_id,
             position,
+            pointer_position: None,
             point: Point::new(10.0, 10.0),
             ready_at: Instant::now() - Duration::from_millis(1),
         });
@@ -1134,6 +1507,7 @@ mod tests {
         app.lsp_hover_pending = Some(LspHoverPending {
             editor_id,
             position,
+            pointer_position: None,
             point: Point::new(10.0, 10.0),
             ready_at: Instant::now() + Duration::from_secs(60),
         });

@@ -5,6 +5,9 @@
 use crate::canvas_editor::features::context_menu::{
     ContextMenuEntry, ContextMenuItem,
 };
+use crate::canvas_editor::features::folding::{
+    FoldMarkerPosition, FoldMarkers,
+};
 use crate::canvas_editor::features::vim::VimMode;
 use crate::canvas_editor::{CodeEditor, IndentStyle};
 use crate::theme::Style;
@@ -557,6 +560,85 @@ impl CodeEditor {
         }
     }
 
+    /// Enables or disables diagnostics.
+    ///
+    /// While disabled, no diagnostic is underlined and
+    /// [`CodeEditor::diagnostics_at`] returns nothing, so a host shows no
+    /// message on hover. The list passed to [`CodeEditor::set_diagnostics`] is
+    /// still stored and kept up to date, so enabling diagnostics again shows
+    /// the current list at once, without waiting for the source to publish
+    /// again. Toggling this setting clears the overlay cache to trigger an
+    /// immediate redraw.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to underline and report diagnostics
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::{
+    ///     CodeEditor, Diagnostic, DiagnosticSeverity, LspPosition, LspRange,
+    /// };
+    ///
+    /// let mut editor = CodeEditor::new("let x = 1;", "rs");
+    /// let at = LspPosition { line: 0, character: 4 };
+    /// editor.set_diagnostics(vec![Diagnostic::new(
+    ///     LspRange { start: at, end: at },
+    ///     DiagnosticSeverity::Warning,
+    ///     "unused variable",
+    /// )]);
+    ///
+    /// editor.set_diagnostics_enabled(false);
+    /// assert!(editor.diagnostics_at(at).is_empty());
+    /// assert_eq!(editor.diagnostics().len(), 1); // still stored
+    ///
+    /// editor.set_diagnostics_enabled(true);
+    /// assert_eq!(editor.diagnostics_at(at).len(), 1);
+    /// ```
+    pub fn set_diagnostics_enabled(&mut self, enabled: bool) {
+        if self.diagnostics_enabled != enabled {
+            self.diagnostics_enabled = enabled;
+            self.overlay_cache.clear();
+        }
+    }
+
+    /// Shows or hides virtual text, such as inlay hints.
+    ///
+    /// While hidden, virtual text takes no space: lines are drawn, wrapped and
+    /// measured as if it did not exist. The layers passed to
+    /// [`CodeEditor::set_virtual_text`] are still stored and kept up to date,
+    /// so showing virtual text again displays the current layers at once.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - Whether to display virtual text
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced::Color;
+    /// use iced_code_editor::{CodeEditor, VirtualText};
+    ///
+    /// let mut editor = CodeEditor::new("let total = 1;", "rs");
+    /// editor.set_virtual_text("inlay-hints", vec![VirtualText {
+    ///     line: 0,
+    ///     column: 9,
+    ///     text: ": u32".to_string(),
+    ///     color: Color::from_rgb(0.5, 0.5, 0.5),
+    /// }]);
+    ///
+    /// editor.set_virtual_text_enabled(false);
+    /// assert!(!editor.virtual_text_enabled());
+    /// assert_eq!(editor.virtual_text("inlay-hints").len(), 1); // still stored
+    /// ```
+    pub fn set_virtual_text_enabled(&mut self, enabled: bool) {
+        if self.virtual_text_enabled != enabled {
+            self.virtual_text_enabled = enabled;
+            self.invalidate_virtual_text_layout();
+        }
+    }
+
     /// Enables or disables sticky scroll.
     ///
     /// Sticky scroll pins the header lines of the blocks enclosing the topmost
@@ -661,6 +743,86 @@ impl CodeEditor {
             self.folding_enabled = enabled;
             self.bump_fold_revision();
         }
+    }
+
+    /// Sets when fold markers (the `▼`/`▶` chevrons) are drawn in the gutter.
+    ///
+    /// [`FoldMarkers::Never`] also frees the fold-marker column, so the text
+    /// moves closer to the line numbers; blocks can still be folded with the
+    /// keyboard shortcuts and the API. The fold state is kept across changes.
+    ///
+    /// # Arguments
+    ///
+    /// * `markers` - When fold markers are drawn
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::{CodeEditor, FoldMarkers};
+    ///
+    /// let mut editor = CodeEditor::new("fn main() {\n    body();\n}", "rs");
+    /// editor.set_fold_markers(FoldMarkers::Never);
+    /// assert_eq!(editor.fold_markers(), FoldMarkers::Never);
+    /// ```
+    pub fn set_fold_markers(&mut self, markers: FoldMarkers) {
+        if self.fold_markers != markers {
+            self.fold_markers = markers;
+            // `Never` changes the gutter width, hence wrapping and hit tests.
+            self.bump_fold_revision();
+        }
+    }
+
+    /// Returns when fold markers are drawn in the gutter.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::{CodeEditor, FoldMarkers};
+    ///
+    /// let editor = CodeEditor::new("fn main() {}", "rs");
+    /// assert_eq!(editor.fold_markers(), FoldMarkers::Always);
+    /// ```
+    pub fn fold_markers(&self) -> FoldMarkers {
+        self.fold_markers
+    }
+
+    /// Sets which side of the line numbers the fold-marker column sits on.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - Where the fold-marker column goes
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::{CodeEditor, FoldMarkerPosition};
+    ///
+    /// let mut editor = CodeEditor::new("fn main() {\n    body();\n}", "rs");
+    /// editor.set_fold_marker_position(FoldMarkerPosition::BeforeLineNumbers);
+    /// ```
+    pub fn set_fold_marker_position(&mut self, position: FoldMarkerPosition) {
+        if self.fold_marker_position != position {
+            self.fold_marker_position = position;
+            self.content_cache.clear();
+            self.overlay_cache.clear();
+        }
+    }
+
+    /// Returns which side of the line numbers the fold-marker column sits on.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::{CodeEditor, FoldMarkerPosition};
+    ///
+    /// let editor = CodeEditor::new("fn main() {}", "rs");
+    /// assert_eq!(
+    ///     editor.fold_marker_position(),
+    ///     FoldMarkerPosition::AfterLineNumbers
+    /// );
+    /// ```
+    pub fn fold_marker_position(&self) -> FoldMarkerPosition {
+        self.fold_marker_position
     }
 
     /// Enables or disables automatic indentation on Enter.
@@ -898,6 +1060,26 @@ impl CodeEditor {
     /// This does not modify document text or enable wrapping. Changing the
     /// width invalidates text and overlay geometry. While wrapping is enabled,
     /// horizontal scrolling is reset so the new visual segments stay visible.
+    ///
+    /// # Arguments
+    ///
+    /// * `column` - Wrap width in columns, or `None` for the viewport width
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::CodeEditor;
+    ///
+    /// let mut editor = CodeEditor::new("fn main() {}", "rs");
+    /// editor.set_wrap_column(Some(80));
+    /// assert_eq!(editor.wrap_column(), Some(80));
+    ///
+    /// editor.set_wrap_column(Some(0)); // Normalized to one column
+    /// assert_eq!(editor.wrap_column(), Some(1));
+    ///
+    /// editor.set_wrap_column(None); // Back to viewport-based wrapping
+    /// assert_eq!(editor.wrap_column(), None);
+    /// ```
     pub fn set_wrap_column(&mut self, column: Option<usize>) {
         let column = column.map(|value| value.max(1));
         if self.wrap_column != column {
@@ -914,6 +1096,23 @@ impl CodeEditor {
     ///
     /// `None` means viewport-based wrapping. The value is retained while
     /// wrapping is disabled; zero is normalized to one by the setter.
+    ///
+    /// # Returns
+    ///
+    /// The fixed wrap width, or `None` when wrapping follows the viewport
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use iced_code_editor::CodeEditor;
+    ///
+    /// let mut editor = CodeEditor::new("fn main() {}", "rs");
+    /// assert_eq!(editor.wrap_column(), None); // Viewport width by default
+    ///
+    /// editor.set_wrap_column(Some(100));
+    /// editor.set_wrap_enabled(false);
+    /// assert_eq!(editor.wrap_column(), Some(100)); // Kept while disabled
+    /// ```
     pub fn wrap_column(&self) -> Option<usize> {
         self.wrap_column
     }

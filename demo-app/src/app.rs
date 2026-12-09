@@ -13,6 +13,7 @@
 //! `application` builder needs one `fn(&mut DemoApp, Message) ->
 //! Task<Message>` regardless of how the handlers behind it are organized.
 
+use crate::decorations;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::types::EditorToggle;
 use crate::types::{EditorId, FontOption, Template};
@@ -180,6 +181,10 @@ pub struct DemoApp {
     lsp_hover_pending: Option<LspHoverPending>,
     #[cfg(not(target_arch = "wasm32"))]
     pub lsp_hover_hide_deadline: Option<Instant>,
+    /// Markdown of the diagnostics under the pointer, shown above the
+    /// server's hover text while the tooltip is up.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub lsp_hover_diagnostics: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub lsp_progress: HashMap<String, HashMap<String, LspProgress>>,
     /// Formatting request awaiting its reply, if any.
@@ -233,6 +238,7 @@ greet("World")
             editor,
             file_path: None,
             is_dirty: false,
+            decorated: false,
             #[cfg(not(target_arch = "wasm32"))]
             lsp_server_key: None,
         };
@@ -283,6 +289,8 @@ greet("World")
             lsp_hover_pending: None,
             #[cfg(not(target_arch = "wasm32"))]
             lsp_hover_hide_deadline: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lsp_hover_diagnostics: None,
             #[cfg(not(target_arch = "wasm32"))]
             lsp_progress: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -476,8 +484,16 @@ greet("World")
         editor.set_reveal_in_file_manager_enabled(false);
         *current_file = None;
 
+        let decorated = template == Template::Decorations;
+        if decorated {
+            decorations::enable(editor);
+        } else {
+            decorations::disable(editor);
+        }
+
         if let Some(tab) = self.get_tab(editor_id) {
             tab.is_dirty = false;
+            tab.decorated = decorated;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -797,6 +813,7 @@ greet("World")
                     editor,
                     file_path: None,
                     is_dirty: false,
+                    decorated: false,
                     #[cfg(not(target_arch = "wasm32"))]
                     lsp_server_key: None,
                 };

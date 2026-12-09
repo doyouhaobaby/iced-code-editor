@@ -12,13 +12,15 @@ use iced_aw::ContextMenu;
 
 use super::text::{expand_tabs, expand_tabs_visible};
 use super::wrapping::{self, WrappingCalculator};
+use crate::buffer::text_utils::char_range_to_byte_range;
 use crate::canvas_editor::features::command_palette::dialog as command_palette_dialog;
 use crate::canvas_editor::features::context_menu;
 use crate::canvas_editor::features::goto_line::dialog as goto_line_dialog;
 use crate::canvas_editor::features::search::dialog as search_dialog;
 use crate::canvas_editor::features::sticky_scroll;
 use crate::canvas_editor::input::ime_requester::ImeRequester;
-use crate::canvas_editor::{CodeEditor, GUTTER_WIDTH, Message, TAB_WIDTH};
+use crate::canvas_editor::virtual_text::LineRun;
+use crate::canvas_editor::{CodeEditor, Message, TAB_WIDTH};
 use std::rc::Rc;
 
 /// Horizontal gap in pixels between the gutter and the code text, matching the
@@ -28,19 +30,63 @@ const CODE_TEXT_LEFT_PADDING: f32 = 5.0;
 /// Thickness in pixels of the separator drawn under the sticky-scroll headers.
 const STICKY_SEPARATOR_WIDTH: f32 = 1.0;
 
+/// Rail width in pixels of the canvas editor's scrollbars (the area that takes
+/// the mouse).
+const SCROLLBAR_WIDTH: f32 = 8.0;
+/// Width in pixels of the scroller (thumb) inside the rail.
+const SCROLLER_WIDTH: f32 = 6.0;
+/// Space in pixels between the scrollbar and the editor's edge.
+const SCROLLBAR_MARGIN: f32 = 2.0;
+
+/// The canvas editor's scrollbar: a thin pill, away from the edge.
+fn canvas_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(SCROLLBAR_WIDTH)
+        .scroller_width(SCROLLER_WIDTH)
+        .margin(SCROLLBAR_MARGIN)
+}
+
+/// How opaque the scroller is: faint with the mouse away from the editor,
+/// plain over it, solid over the scrollbar or while dragging it. Returns the
+/// (vertical, horizontal) factors.
+fn scroller_alpha(status: scrollable::Status) -> (f32, f32) {
+    let pick = |on_bar: bool| if on_bar { 1.0 / 0.6 } else { 1.0 };
+    match status {
+        scrollable::Status::Active { .. } => (0.6, 0.6),
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered: v,
+            is_horizontal_scrollbar_hovered: h,
+            ..
+        } => (pick(v), pick(h)),
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged: v,
+            is_horizontal_scrollbar_dragged: h,
+            ..
+        } => (pick(v), pick(h)),
+    }
+}
+
 /// Builds the transparent-container scrollable style shared by the canvas
-/// editor's vertical and horizontal scrollbars.
+/// editor's vertical and horizontal scrollbars: pill-shaped scrollers whose
+/// opacity follows the mouse (see [`scroller_alpha`]).
 fn canvas_scrollbar_style(
     scrollbar_bg: Color,
     scroller_color: Color,
+    status: scrollable::Status,
 ) -> scrollable::Style {
+    let (v, h) = scroller_alpha(status);
+    let scale =
+        |a: f32| Color { a: (scroller_color.a * a).min(1.0), ..scroller_color };
+    // A radius larger than the scroller: the renderer caps it at half the
+    // side, so the ends are round.
+    let pill = SCROLLBAR_WIDTH * 10.0;
     scrollable::Style {
         container: container::Style {
             background: Some(Background::Color(Color::TRANSPARENT)),
             ..container::Style::default()
         },
-        vertical_rail: scrollable_rail(scrollbar_bg, scroller_color, 4.0),
-        horizontal_rail: scrollable_rail(scrollbar_bg, scroller_color, 4.0),
+        vertical_rail: scrollable_rail(scrollbar_bg, scale(v), pill),
+        horizontal_rail: scrollable_rail(scrollbar_bg, scale(h), pill),
         gap: None,
         auto_scroll: scrollable::AutoScroll {
             background: Color::TRANSPARENT.into(),
@@ -81,8 +127,8 @@ impl CodeEditor {
         let scrollbar_bg = self.style.scrollbar_background;
         let scroller_color = self.style.scroller_color;
 
-        move |_theme, _status| {
-            canvas_scrollbar_style(scrollbar_bg, scroller_color)
+        move |_theme, status| {
+            canvas_scrollbar_style(scrollbar_bg, scroller_color, status)
         }
     }
 
@@ -107,6 +153,7 @@ impl CodeEditor {
             .id(self.scrollable_id.clone())
             .width(Length::Fill)
             .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(canvas_scrollbar()))
             .on_scroll(Message::Scrolled)
             .style(self.create_scrollable_style())
     }
@@ -160,12 +207,10 @@ impl CodeEditor {
         .id(self.horizontal_scrollable_id.clone())
         .width(Length::Fill)
         .height(Length::Fixed(12.0))
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new(),
-        ))
+        .direction(scrollable::Direction::Horizontal(canvas_scrollbar()))
         .on_scroll(Message::HorizontalScrolled)
-        .style(move |_theme, _status| {
-            canvas_scrollbar_style(scrollbar_bg, scroller_color)
+        .style(move |_theme, status| {
+            canvas_scrollbar_style(scrollbar_bg, scroller_color, status)
         });
 
         Some(h_scrollable.into())
@@ -185,7 +230,9 @@ impl CodeEditor {
                 container(
                     Space::new().width(Length::Fill).height(Length::Fill),
                 )
-                .width(Length::Fixed(GUTTER_WIDTH))
+                // Spans the fold margin too when it comes first, so the
+                // whole gutter left of the numbers shares one background.
+                .width(Length::Fixed(self.gutter_columns().line_numbers.end))
                 .height(Length::Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(gutter_background)),
@@ -288,23 +335,10 @@ impl CodeEditor {
             self.cursors.primary_position().0,
             self.cursors.primary_position().1,
         ) {
-            let vl = &visual_lines[cursor_visual];
-            let line_content = self.buffer.line(vl.logical_line);
-            let prefix_len =
-                self.cursors.primary_position().1.saturating_sub(vl.start_col);
-            let prefix_text: String = line_content
-                .chars()
-                .skip(vl.start_col)
-                .take(prefix_len)
-                .collect();
-            let cursor_x = self.gutter_width()
-                + 5.0
-                + crate::canvas_editor::measure_text_width(
-                    &prefix_text,
-                    self.full_char_width,
-                    self.char_width,
-                )
-                - self.horizontal_scroll_offset;
+            let cursor_x = self.caret_content_x(
+                &visual_lines[cursor_visual],
+                self.cursors.primary_position().1,
+            ) - self.horizontal_scroll_offset;
 
             // Calculate visual Y position relative to the viewport
             // We subtract viewport_scroll because the content is scrolled up/down
@@ -347,6 +381,17 @@ impl CodeEditor {
 
         let mut row = Row::new();
 
+        // Keep the fold margin empty: a pinned header is not where the user
+        // folds, and a chevron there would invite a click that does nothing.
+        let fold_margin_width = self.fold_margin_width();
+        let fold_margin =
+            || Space::new().width(Length::Fixed(fold_margin_width));
+        let markers_first = self.fold_marker_position
+            == crate::FoldMarkerPosition::BeforeLineNumbers;
+        if markers_first {
+            row = row.push(fold_margin());
+        }
+
         if self.line_numbers_enabled {
             row = row.push(
                 container(
@@ -362,24 +407,34 @@ impl CodeEditor {
             );
         }
 
-        // Keep the fold margin empty: a pinned header is not where the user
-        // folds, and a chevron there would invite a click that does nothing.
-        row = row
-            .push(Space::new().width(Length::Fixed(self.fold_margin_width())));
+        if !markers_first {
+            row = row.push(fold_margin());
+        }
         row =
             row.push(Space::new().width(Length::Fixed(CODE_TEXT_LEFT_PADDING)));
 
         let spans =
             self.highlighted_line_cached(line, syntax, theme, syntax_set);
+        let line_content = self.buffer.line(line);
+        let cols = (0, self.buffer.line_len(line));
         let mut code = Row::new();
-        for (color, content) in spans.iter() {
-            let color = *color;
-            // Match the canvas text layer, so a pinned header shows the same
-            // whitespace glyphs as the line it mirrors.
-            let content = if self.show_whitespace {
-                expand_tabs_visible(content, TAB_WIDTH)
-            } else {
-                expand_tabs(content, TAB_WIDTH).into_owned()
+        for run in self.line_runs(line, Some(spans.as_slice()), cols, None) {
+            let (content, color) = match run {
+                LineRun::Text { start, end, color } => {
+                    let (start_byte, end_byte) =
+                        char_range_to_byte_range(line_content, start, end);
+                    let content = &line_content[start_byte..end_byte];
+                    // Match the canvas text layer, so a pinned header shows
+                    // the same whitespace glyphs as the line it mirrors.
+                    let content = if self.show_whitespace {
+                        expand_tabs_visible(content, TAB_WIDTH)
+                    } else {
+                        expand_tabs(content, TAB_WIDTH).into_owned()
+                    };
+                    (content, color)
+                }
+                LineRun::Virtual(item) => (item.text.clone(), item.color),
+                LineRun::Preedit(_) => continue,
             };
             // Unicode headers need the same fallback as the canvas text layer.
             let span_font =
@@ -502,6 +557,39 @@ impl CodeEditor {
         iced::Element::new(ime_layer)
     }
 
+    /// Wraps the canvas scrollable in the right-click context menu.
+    ///
+    /// The menu owns its transient open/close state and positions itself at
+    /// the right-click location. Its widget *captures* the right press before
+    /// forwarding it to its underlay, and a `Stack` stops delivering a
+    /// captured event after its topmost layer. Wrapping the whole editor stack
+    /// therefore hid the press from the canvas, which sits below the IME and
+    /// dialog layers: no `ContextMenuRequested` was published, so the caret
+    /// and selection handling for context clicks never ran.
+    ///
+    /// A scrollable forwards events to its content whether or not they were
+    /// captured, so wrapping only the scrollable keeps the menu over the same
+    /// area while the canvas still sees the press.
+    fn with_context_menu<'a>(
+        &self,
+        underlay: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let action_context = self.action_context();
+        let custom_context_menu_entries =
+            self.custom_context_menu_entries().to_vec();
+        let default_context_menu_enabled = self.default_context_menu_enabled();
+        let translations = self.translations;
+        ContextMenu::new(underlay, move || {
+            context_menu::view(
+                &custom_context_menu_entries,
+                default_context_menu_enabled,
+                action_context,
+                translations,
+            )
+        })
+        .into()
+    }
+
     /// Creates the view element with scrollable wrapper.
     ///
     /// The backgrounds (editor and gutter) are handled by container styles
@@ -534,8 +622,11 @@ impl CodeEditor {
         // Calculate canvas height and visual lines
         let (visual_lines, canvas_height) = self.calculate_canvas_height();
 
-        // Create scrollable containing the canvas
-        let scrollable = self.create_canvas_with_scrollable(canvas_height);
+        // Create scrollable containing the canvas, with the right-click menu
+        // wrapped directly around it (see `with_context_menu`).
+        let scrollable = self.with_context_menu(
+            self.create_canvas_with_scrollable(canvas_height),
+        );
 
         // Create background layer with gutter and code backgrounds
         let background_row = self.create_background_layer();
@@ -607,23 +698,6 @@ impl CodeEditor {
             .height(Length::Fill)
             .clip(true);
 
-        // The context menu owns its transient open/close state and positions
-        // itself at the right-click location. The canvas still receives the
-        // right-click event so it can preserve or reposition the selection.
-        let action_context = self.action_context();
-        let custom_context_menu_entries =
-            self.custom_context_menu_entries().to_vec();
-        let default_context_menu_enabled = self.default_context_menu_enabled();
-        let translations = self.translations;
-        let editor_container = ContextMenu::new(editor_container, move || {
-            context_menu::view(
-                &custom_context_menu_entries,
-                default_context_menu_enabled,
-                action_context,
-                translations,
-            )
-        });
-
         // When wrap is disabled, add a horizontal scrollbar below the editor.
         let editor_body: Element<'_, Message> = if self.wrap_enabled {
             editor_container.into()
@@ -633,12 +707,15 @@ impl CodeEditor {
             // wrapping is enabled (the default), especially after every edit in
             // a large file.
             let max_content_width = self.max_content_width();
+            // A composition can temporarily create a scrollbar. Keep the
+            // editor in the same layout node so its widget state survives.
+            let column = Column::new().push(editor_container);
             if let Some(h_scrollbar) =
                 self.create_horizontal_scrollbar(max_content_width)
             {
-                Column::new().push(editor_container).push(h_scrollbar).into()
+                column.push(h_scrollbar).into()
             } else {
-                editor_container.into()
+                column.into()
             }
         };
 
@@ -1064,7 +1141,11 @@ mod tests {
     fn test_canvas_scrollbar_style_uses_transparent_container() {
         let bg = Color::from_rgb(0.1, 0.2, 0.3);
         let scroller = Color::from_rgb(0.4, 0.5, 0.6);
-        let style = canvas_scrollbar_style(bg, scroller);
+        let active = scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        };
+        let style = canvas_scrollbar_style(bg, scroller, active);
 
         assert_eq!(
             style.container.background,
@@ -1073,6 +1154,39 @@ mod tests {
         let expected_rail = scrollable_rail(bg, scroller, 4.0);
         assert_eq!(style.vertical_rail.background, expected_rail.background);
         assert_eq!(style.horizontal_rail.background, expected_rail.background);
+    }
+
+    #[test]
+    fn test_canvas_scroller_is_faint_away_and_solid_on_the_bar() {
+        let bg = Color::TRANSPARENT;
+        let scroller = Color::from_rgba(0.4, 0.5, 0.6, 0.6);
+        let alpha = |status| match canvas_scrollbar_style(bg, scroller, status)
+            .vertical_rail
+            .scroller
+            .background
+        {
+            Background::Color(c) => c.a,
+            // Not a solid color: NaN makes every comparison below fail.
+            _ => f32::NAN,
+        };
+        let away = alpha(scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        });
+        let over = alpha(scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: false,
+            is_vertical_scrollbar_hovered: false,
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        });
+        let on_bar = alpha(scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: false,
+            is_vertical_scrollbar_dragged: true,
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        });
+        assert!(away < over && over < on_bar, "{away} {over} {on_bar}");
+        assert!((on_bar - 1.0).abs() < 1e-6);
     }
 }
 

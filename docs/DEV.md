@@ -33,6 +33,10 @@
    - [Cursor Blinking](#cursor-blinking)
    - [Focus Management](#focus-management)
    - [Selection Rendering](#selection-rendering)
+   - [Diagnostic Underlines](#diagnostic-underlines)
+   - [Virtual Text](#virtual-text)
+   - [Range Styles](#range-styles)
+   - [Scrollbars](#scrollbars)
    - [Scroll-to-Cursor](#scroll-to-cursor)
    - [Internationalization (i18n)](#internationalization-i18n)
    - [CJK and Asian Character Support](#cjk-and-asian-character-support)
@@ -42,6 +46,7 @@
    - [Layer 2 — `LspProcessClient` (`canvas_editor/lsp/process/mod.rs`)](#layer-2--lspprocessclient-canvas_editorlspprocessmodrs)
    - [Layer 3 — `LspOverlayState` + `view_lsp_overlay` (`canvas_editor/lsp/process/overlay.rs`)](#layer-3--lspoverlaystate--view_lsp_overlay-canvas_editorlspprocessoverlayrs)
    - [Applying server edits (`canvas_editor/lsp/edits.rs`)](#applying-server-edits-canvas_editorlspeditsrs)
+   - [Document synchronization (`canvas_editor/lsp/sync.rs`)](#document-synchronization-canvas_editorlspsyncrs)
    - [Event flow](#event-flow)
 6. [Performance Considerations](#performance-considerations)
    - [Canvas Caching](#1-canvas-caching)
@@ -112,12 +117,18 @@ iced-code-editor/
     ├── config.rs              # Builder-style set_*/with_*/getter configuration methods
     ├── bool_options.rs        # Macro generating the boolean options' getters/builders
     ├── focus.rs               # Editor focus management
+    ├── diagnostics.rs         # set_diagnostics/diagnostics/diagnostics_at + range-to-visual-line clipping
+    ├── virtual_text.rs        # Layers of text drawn in a line outside the buffer (inlay hints)
+    ├── range_style.rs         # Layers of colors over the syntax highlighting (semantic tokens)
     ├── bench_support.rs       # Criterion benchmark harness (feature: bench)
+    ├── *_tests.rs             # Cross-module behavior tests (indent, wrap,
+    │                          #   option, sticky, Unicode rendering)
     ├── editing/               # Cursor, selection, clipboard, undo/redo
     │   ├── mod.rs
     │   ├── cursor.rs           # Cursor movement/positioning, paging, scroll-to-cursor
     │   ├── cursor_set.rs       # Multi-cursor collection (Cursor / CursorSet)
     │   ├── selection.rs        # Text selection logic
+    │   ├── word.rs             # Word boundaries for word motion/deletion
     │   ├── clipboard.rs        # Clipboard operations
     │   ├── history.rs          # Command history management
     │   └── command/            # Command pattern for undo/redo
@@ -138,7 +149,7 @@ iced-code-editor/
     │       ├── deletion.rs      # Backspace, Delete, delete-selection
     │       ├── navigation.rs    # Arrows, Home/End, Page Up/Down, goto position
     │       ├── clipboard.rs     # Cut/copy/paste messages
-    │       ├── mouse.rs         # Click, drag, double/triple click, context menu
+    │       ├── mouse.rs         # Click, Shift+Click, drag, double/triple click, context menu
     │       ├── multi_cursor.rs  # Alt+Click, add cursor above/below, next occurrence
     │       ├── line_ops.rs      # Move/duplicate line, toggle comment
     │       ├── history_ops.rs   # Undo/redo
@@ -149,10 +160,12 @@ iced-code-editor/
     │   ├── canvas.rs            # canvas::Program trait implementation
     │   ├── text.rs              # Glyph drawing, tab/whitespace expansion, guides
     │   ├── highlighting.rs      # Syntax resolution, per-line highlight cache, palettes
+    │   ├── token_colors.rs      # Scope-based TokenColors overrides
     │   ├── gutter.rs            # Line numbers, wrap indicators, fold chevrons
-    │   ├── overlays.rs          # Selection/cursor/search highlight drawing
+    │   ├── overlays.rs          # Selection/cursor/search highlight, diagnostic underline drawing
     │   ├── wrapping.rs          # Line wrapping (logical <-> visual lines)
-    │   └── view.rs              # Iced UI view construction
+    │   ├── search_focus_tests.rs # Search toolbar focus/layout tests
+    │   └── view.rs              # Iced UI view construction, pill scrollbar styling
     ├── features/                # Optional editor features
     │   ├── mod.rs
     │   ├── actions.rs            # SharedAction, ActionContext, shortcut hint strings
@@ -173,8 +186,11 @@ iced-code-editor/
     │   │   ├── dialog.rs
     │   │   └── update.rs
     │   ├── search/                # Search/replace
-    │   │   ├── mod.rs             # Search state and matching
-    │   │   ├── dialog.rs          # Search/replace dialog UI
+    │   │   ├── mod.rs             # Search state and literal matching
+    │   │   ├── pattern.rs         # Whole-word, regex and multiline matching
+    │   │   ├── dialog.rs          # Search/replace toolbar UI
+    │   │   ├── shortcuts.rs       # Toolbar key bindings + platform hint labels
+    │   │   ├── icons.rs           # Vector toolbar icons
     │   │   └── update.rs
     │   └── vim/                   # Vim emulation
     │       ├── mod.rs
@@ -219,6 +235,10 @@ pub struct CodeEditor {
     bracket_pair_colorization_enabled: bool, // Rainbow-bracket depth coloring
     indent_style: IndentStyle,           // Spaces(n) or Tab
     search_state: search::SearchState,   // Search/replace state
+    diagnostics: Vec<lsp::Diagnostic>,   // Ranges drawn with a wavy underline
+    virtual_text: VirtualTextLayers,     // Text drawn in lines, outside the buffer
+    virtual_text_enabled: bool,          // Shows or hides that text; layers are kept
+    range_styles: RangeStyleLayers,      // Colors drawn over the syntax highlighting
     lsp_client: Option<Box<dyn LspClient>>, // Optional LSP connection
     highlight_cache: RefCell<Option<HighlightCache>>, // Sequential span cache
     bracket_depth_cache: RefCell<BracketDepthCache>, // Sequential nesting-depth cache
@@ -326,7 +346,11 @@ The `from_iced_theme()` function automatically extracts colors from any Iced the
 - **Gutter**: Uses `palette.background.weak` for subtle distinction
 - **Line Numbers**: Intelligently dimmed/blended based on theme darkness
 - **Current Line**: Subtle highlight using `palette.primary.weak` with transparency
-- **Scrollbar**: Uses `palette.secondary.weak` for visibility
+- **Scrollbar**: Uses `palette.secondary.weak` for visibility (see
+  [Scrollbars](#scrollbars) for the opacity rules)
+- **Diagnostics**: `palette.danger.base` (error), `palette.warning.base`
+  (warning), `palette.primary.base` (information), `palette.secondary.base`
+  (hint)
 
 **Color Helpers:**
 
@@ -474,11 +498,13 @@ changes do not invalidate the expensive text geometry:
 
 - **`content_cache`** — syntax-highlighted glyphs and the line-number gutter.
   Intentionally kept stable across cursor/selection movement, so mouse-drag
-  selection stays smooth. Cleared only when the buffer, syntax, theme, or layout
-  (wrap/fold) changes.
+  selection stays smooth. Cleared only when the buffer, syntax, theme, layout
+  (wrap/fold), virtual text or range styles change.
 - **`overlay_cache`** — cursor and current-line highlight, selection rectangles,
-  search-match highlights and IME preedit decorations. Cleared on every cursor
-  blink, selection drag and search update.
+  search-match highlights, diagnostic underlines and IME preedit decorations.
+  Cleared on every cursor blink, selection drag, search update,
+  `set_diagnostics` call that changes the list and virtual text change, since
+  virtual text moves the x position of everything after it.
 
 ```rust
 self.content_cache.clear();  // buffer / layout changed
@@ -538,7 +564,7 @@ exists rather than a preference for macros:
 - **The generated example *asserts* the default** rather than stating it in
   prose the way the hand-written getters did. A default that changes now fails
   a doctest instead of quietly contradicting its own documentation. That is a
-  meaningful share of the 240 doctests.
+  meaningful share of the doctests.
 
 The doc shape is stated once in the macro, so an option cannot arrive with a
 section missing — which matters under `missing_docs = "deny"` and the project's
@@ -560,18 +586,58 @@ enables it. It must be declared with `default-features = false, features =
 `onig` backend into a workspace that builds syntect with the pure-Rust
 `default-fancy` backend and targets WASM.
 
-The token palette is not fixed: `CodeEditor::resolve_syntax` picks
-`base16-ocean.light` or `base16-ocean.dark` from the lightness of the editor
-`Style`'s background (`theme::is_dark_background`). Because the per-line cache
-stores *resolved colors* rather than scopes, `set_theme` invalidates it. The
-rainbow-bracket cycle (`CodeEditor::bracket_pair_colors`) branches on the same
-predicate.
+The token palette is not fixed: `CodeEditor::resolve_syntax` uses
+`Style::syntax_theme_name` when it names a syntect bundled theme, and otherwise
+picks `base16-ocean.light` or `base16-ocean.dark` from the lightness of the
+editor `Style`'s background (`theme::is_dark_background`). An unknown name falls
+back to that automatic choice. Because the per-line cache stores *resolved
+colors* rather than scopes, `set_theme` invalidates it. The rainbow-bracket
+cycle (`CodeEditor::bracket_pair_colors`) branches on the same predicate.
 
 Resolution itself is memoized per editor in `ResolvedSyntax` (`caches.rs`).
 `find_syntax_by_extension` is a linear scan over every bundled grammar's
 extension list, and the canvas re-resolves on every frame. The memo is
-*self-keyed* on the syntax identifier and the background lightness rather than
-invalidated by hand, so `set_syntax`/`set_theme` cannot leave it stale.
+*self-keyed* on the syntax identifier, the background lightness and the
+requested theme name rather than invalidated by hand, so
+`set_syntax`/`set_theme` cannot leave it stale.
+
+**Legible colors.** Some themes express a scope as a *background* highlight:
+base16 paints `invalid.illegal` with the theme background as foreground and red
+behind it. Drawing only the foreground made half-typed code (a stray comma, an
+unmatched brace) vanish. `readable_color` (`render/highlighting.rs`) keeps the
+foreground when its luminance differs from the editor background by at least
+`MIN_CONTRAST` (0.12), else uses the style's background color (so invalid tokens
+read as red), else the editor's text color.
+
+**Token color overrides.** `Style::token_colors` (`TokenColors`) recolors token
+kinds by TextMate scope, independently of the theme. `render/token_colors.rs`
+replays each line's `ScopeStackOp`s alongside `RangedHighlightIterator`
+(`TokenColorizer`), so every highlighted range is matched against its scope
+stack: a key scope anywhere in the stack (`meta.mapping.key`,
+`support.type.property-name`, `entity.name.tag.yaml`, ...) wins, then any
+`comment` scope, then the innermost scope that is neither `meta.*` nor a
+`punctuation.definition` delimiter is matched against `string`,
+`constant.numeric`, `constant.language` and `punctuation`. When `TokenColors` is
+empty no scope bookkeeping runs at all. Overrides are used as given: they skip
+the contrast check, which is the host's choice.
+
+**Registered syntaxes.** `register_syntaxes` (`render/highlighting.rs`) adds
+`.sublime-syntax` definitions for languages that syntect and `two-face` do not
+ship. Definitions are parsed at once (an invalid one returns
+`SyntaxRegistrationError::Parse` and none is kept) and queued in
+`EXTRA_SYNTAXES`. The first editor that highlights builds two process-wide
+sets, each once: `SYNTAX_SET` (the bundled grammars) and `EXTRA_SET` (the
+registered ones). A call after that returns
+`SyntaxRegistrationError::AlreadyBuilt`.
+
+The registered syntaxes form a set of their own on purpose. Adding them to the
+bundled set with `SyntaxSet::into_builder` re-links every bundled grammar: about
+400 ms in release, against about 20 ms to load the bundled set alone. The
+consequence: a registered syntax can include another registered syntax by
+scope, but not a bundled one. Resolution looks up `EXTRA_SET` by file extension
+first, so a registered syntax also replaces a bundled one that claims the same
+extension. A syntax is always parsed with the set that owns it. With nothing
+registered, highlighting is the same as before.
 
 `CodeEditor::syntax` returns the identifier the host set; `syntax_name` returns
 the grammar it resolved to, including the `"Plain Text"` fallback. Status bars
@@ -596,6 +662,11 @@ let spans = self.highlighted_line_cached(logical_line, syntax, theme, syntax_set
   edited line down.
 - `highlight_line_spans()` (independent, single-line) is retained for tests and
   benchmarks.
+- Each content frame may parse at most `HIGHLIGHT_LINES_PER_FRAME` new lines
+  *and* spend at most `HIGHLIGHT_TIME_PER_FRAME` (8 ms). When a request cannot
+  be served, `highlight_catch_up_pending` is set and the canvas asks for the
+  next frame on `RedrawRequested`, so a large file finishes coloring while the
+  user is idle.
 
 See [Syntax Highlighting Optimization](#2-syntax-highlighting-optimization) for the
 full cache and invalidation strategy.
@@ -680,13 +751,19 @@ pub struct VisualLine {
 - **Viewport wrapping** (`wrap_column = None`): wraps at the available pixel width
   (viewport width minus the gutter), using the CJK-aware character widths.
 - **Fixed-column wrapping** (`wrap_column = Some(n)`): wraps at `n` characters.
+  `set_wrap_column()` normalizes `Some(0)` to `Some(1)`, clears both canvas
+  layers when the value changes, and resets the horizontal scroll while
+  wrapping is on. The value is kept while wrapping is off.
 - **Folding-aware**: logical lines hidden by collapsed folds produce no visual lines
   (the `hidden` set is passed in — see [Code Folding](#code-folding)).
+- **Virtual-text-aware**: displayed [virtual text](#virtual-text) counts in the width
+  of the character it is drawn with. `CodeEditor::wrapping_calculator()` builds the
+  calculator with these widths, so every caller wraps the same way.
 - `logical_to_visual()` maps a buffer position to its visual line for cursor placement.
 
 The result is memoized in `visual_lines_cache`, keyed by buffer revision, viewport
-and gutter width, wrap settings, fold revision and font metrics, so wrapping is only
-recomputed when one of those inputs changes.
+and gutter width, wrap settings, fold revision, font metrics and virtual text
+revision, so wrapping is only recomputed when one of those inputs changes.
 
 ### Code Folding
 
@@ -717,6 +794,22 @@ pub fn hidden_lines(regions: &[FoldRegion], collapsed: &HashSet<usize>) -> HashS
   fed to the `WrappingCalculator` so collapsed lines simply disappear from layout.
 - Trailing blank lines are trimmed from a region so a collapsed block does not swallow
   the gap before the next block; nested blocks each yield independent regions.
+
+**Fold markers and gutter layout.** `FoldMarkers` (`Always`, `OnGutterHover`,
+`Never`) decides when chevrons are drawn, and `FoldMarkerPosition` which side
+of the line numbers their column sits on. Every consumer reads the column
+extents from one place, `CodeEditor::gutter_columns()` (`metrics.rs`): chevron
+and number drawing (`render/gutter.rs`), fold clicks
+(`fold_header_at_point`), the gutter background width and the sticky-header
+row. `Never` makes `fold_margin_width()` return 0, so the column is freed (the
+visual-lines cache is keyed on the gutter width) and no click target remains.
+
+`OnGutterHover` needs the pointer position during `&self` canvas events, so
+`gutter_hovered` is a `Cell<bool>` updated by `update_gutter_hover`. It
+invalidates the content layer (where chevrons are drawn) only when the hover
+state flips in that mode. When the pointer leaves the canvas no message is
+published, so `handle_mouse_event` returns an explicit `request_redraw` to hide
+the markers. Collapsed headers keep their `▶` in every mode except `Never`.
 
 ### Sticky Scroll
 
@@ -765,9 +858,9 @@ a deeply nested block would bury the code the reader is looking at.
 **Rendering** is a widget layer, not canvas geometry: `create_sticky_scroll_layer`
 stacks a `Column` of header rows over the editor, each row a `MouseArea`
 publishing `Message::StickyScrollJump(line)`. Each header reuses
-`highlighted_line_cached()` and the same tab expansion as the canvas text
-layer, so a pinned header is visually identical to the line it mirrors. The
-fold margin is deliberately left empty — a chevron there would invite a click
+`highlighted_line_cached()`, `CodeEditor::line_runs` and the same tab expansion
+as the canvas text layer, so a pinned header shows the text, range styles and
+virtual text of the line it mirrors. The fold margin is deliberately left empty — a chevron there would invite a click
 that does nothing.
 
 **Clicking a header must account for the layer itself.** The sticky layer is
@@ -779,33 +872,63 @@ headers, which is the bug `3b2084c` fixed.
 
 ### Search and Replace
 
-**Location:** `canvas_editor/features/search/mod.rs` (state/matching), `canvas_editor/features/search/dialog.rs` (UI)
+**Location:** `canvas_editor/features/search/mod.rs` (state, literal matching),
+`canvas_editor/features/search/pattern.rs` (whole-word / regex / multiline matching),
+`canvas_editor/features/search/dialog.rs` (toolbar UI),
+`canvas_editor/features/search/shortcuts.rs` (toolbar key bindings and hint labels),
+`canvas_editor/features/search/icons.rs` (vector toolbar icons),
+`canvas_editor/features/search/update.rs` (message handlers)
 
-A built-in find/replace dialog, gated by `search_replace_enabled`.
+A built-in find/replace toolbar, gated by `search_replace_enabled`.
 
 ```rust
 pub struct SearchState {
     pub query: String,
     pub replace_with: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+    pub multiline: bool,                // expanded (multi-line) inputs
+    pub search_content: text_editor::Content,  // backing store of the expanded inputs
+    pub replace_content: text_editor::Content,
+    pub pattern_error: Option<String>,  // invalid regex, shown in the toolbar
     pub is_open: bool,
     pub is_replace_mode: bool,          // search-only vs search+replace
-    pub matches: Vec<SearchMatch>,      // all matches in the buffer
+    pub matches: Vec<SearchMatch>,      // match starts, in document order
     pub current_match_index: Option<usize>,
     pub focused_field: SearchFocusedField, // Tab navigation
-    // input IDs ...
+    // input IDs, per-match details ...
 }
 ```
 
+**Two matching paths.** A plain literal query goes through `find_matches()`,
+which scans line by line and returns every `SearchMatch { line, col }` (columns
+are UTF-8 character offsets). As soon as *whole word*, *regex*, or a query
+containing `\n` is involved, `update_matches()` switches to `pattern::find()`
+instead. It joins the buffer with `\n`, compiles the query with the `regex`
+crate (a literal query is `regex::escape`d first), and returns a `MatchDetail`
+per match: start, logical end, length in characters, and the *expanded*
+replacement. Keeping the details is what lets a match span several lines and
+lets a replacement use capture groups (`$1`, `${name}`, `$$` for a literal
+dollar). `match_end()` and `replacement()` read them back, and fall back to the
+literal query length when there are none. A regex that fails to compile clears
+the matches and stores the message in `pattern_error`.
+
 **Behaviour:**
 
-- `find_matches()` scans the buffer and returns every `SearchMatch { line, col }`
-  (columns are UTF-8 character offsets). Re-run on query change or case toggle.
+- The match list is capped at `MAX_MATCHES` for display; Replace All and
+  Select All Matches re-scan without the cap.
 - `next_match()` / `previous_match()` cycle through results; `select_match_near_cursor()`
   jumps to the match closest to the caret when the dialog opens.
+- **Select all matches** (`Alt+Enter`) turns every match into a selection of a
+  multi-cursor set, keeping the current match as the primary cursor. It is
+  ignored while Vim mode is on, since Vim is single-cursor.
+- Replace All is one `CompositeCommand`, so it undoes in one step.
 - Matches are highlighted in the `overlay_cache` layer; only the visible match range
   is drawn (`get_visible_match_range()`).
-- All dialog labels and placeholders are localized through the i18n layer.
+- `shortcuts.rs` is the single place that maps each toolbar `Message` to its
+  key binding and to its platform-specific tooltip hint (`⌥ ⌘ R` vs `Alt+R`).
+- All dialog labels, tooltips and placeholders are localized through the i18n layer.
 
 ### Command Palette
 
@@ -940,6 +1063,17 @@ each surface has its own order. It exists so that
 is exhaustive by construction: a new variant that is not added to the array
 fails to compile against its declared length `[Self; 7]`. Adding a shared
 action therefore cannot silently skip one surface.
+
+**Event routing.** `iced_aw::ContextMenu` *captures* the right press before
+forwarding it to its underlay, and an iced `Stack` stops delivering a captured
+event after its topmost layer. The menu therefore wraps only the canvas
+scrollable (`with_context_menu` in `render/view.rs`), never the whole editor
+stack: wrapped around the stack, it hid the press from the canvas below the IME
+and dialog layers, so `ContextMenuRequested` was never published and the
+caret/selection handling for context clicks never ran. A scrollable forwards
+events to its content whether or not they were captured.
+`tests/context_menu_events.rs` checks the routing through the real widget tree
+with `iced_test`.
 
 **Availability** is read from `ActionContext`, a snapshot built by
 `CodeEditor::action_context()` (has a selection, history is non-empty, folding
@@ -1335,9 +1469,18 @@ pub fn request_focus(&self) {
 }
 ```
 
-**Automatic focus capture:**
+**Automatic focus capture and release:**
 
-- Mouse clicks inside an editor automatically capture focus
+- Mouse clicks inside an editor automatically capture focus. Every click
+  handler goes through `take_focus_from_click()` (`input/update/mouse.rs`),
+  which also clears `focus_locked`: a click is an explicit request for focus.
+- A left press *outside* the canvas publishes `Message::CanvasFocusLost` when
+  the editor holds canvas focus (`input/events.rs`). iced 0.14 delivers
+  keyboard events to every widget, so without this the editor kept consuming
+  keystrokes (and Ctrl+C/X/A) meant for a `text_input` the user had clicked.
+  The press is not captured: it belongs to the widget under the pointer.
+- `lose_focus()` remains for focus changes without a click (keyboard
+  navigation, programmatic focus).
 - First editor created receives focus by default
 
 **Keyboard event filtering:**
@@ -1356,6 +1499,16 @@ if focused_id != self.editor_id {
 - Cursor blinking paused for unfocused editors (performance optimization)
 
 **Design rationale:** Global `AtomicU64` provides thread-safe coordination without locking overhead or parameter threading. `Ordering::Relaxed` is sufficient for single-threaded GUI context.
+
+**Unit tests get one focus slot per thread.** Under `#[cfg(test)]`,
+`FOCUSED_EDITOR_ID` is a `thread_local!` instead of a process-wide static.
+libtest runs each test on its own thread, and with a shared slot a test calling
+`request_focus()` stole focus from a test running in parallel, which then
+dropped its keyboard input and failed intermittently. All access goes through
+`focused_editor_id()` / `set_focused_editor_id()` (`canvas_editor/mod.rs`), so
+the two variants stay interchangeable. Doctests, integration tests and the
+demo-app build the library without `cfg(test)`, so they keep the real global
+slot.
 
 ### Selection Rendering
 
@@ -1378,8 +1531,177 @@ pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
 **Rendering:**
 
 - Every cursor with an active selection is rendered.
-- Single-line selection: a single rectangle.
-- Multi-line selection: three rectangles (first line, middle block, last line).
+- `selection_segments()` (`render/overlays.rs`) yields one
+  `(visual_index, column range)` segment per visual row of the selection,
+  clamped to the drawn window. The overlay layer redraws on every caret blink,
+  so selecting all of a 90k-line document used to queue 90,000 rectangles per
+  frame; only the visible rows are now drawn. The window is the same one used
+  by search highlights, and the overlay cache is cleared when it moves.
+
+**Shift+Click** (`handle_shift_click_msg`) keeps the primary selection's anchor
+(or the caret when nothing is selected), moves its far end to the click, drops
+extra cursors and starts a drag. In Vim mode the mouse release turns it into a
+Visual selection, as for a drag.
+
+### Diagnostic Underlines
+
+**Location:** `canvas_editor/diagnostics.rs`, `render/overlays.rs`
+(`draw_diagnostics`)
+
+`CodeEditor::set_diagnostics` replaces the list of `Diagnostic` values (an
+`LspRange`, a `DiagnosticSeverity`, a `message` and an optional `source`,
+such as `rustc` or `clippy`). An identical list is ignored; any other
+list clears `overlay_cache`. The types live in `canvas_editor/lsp/mod.rs` but do
+not depend on the `lsp-process` feature: any source can supply the list. With
+`LspProcessClient`, it comes from `LspEvent::Diagnostics` (see
+[Layer 2](#layer-2--lspprocessclient-canvas_editorlspprocessmodrs)); the host
+routes it to the editor whose `lsp_document_uri()` matches.
+
+**Toggle.** `diagnostics_enabled` (default `true`, generated getter and builder
+in `bool_options.rs`, setter in `config.rs`) gates the *display* only:
+`draw_diagnostics` returns early and `diagnostics_at` returns an empty list.
+`set_diagnostics` keeps storing the list while it is off, like folding keeps
+`collapsed_folds`, so enabling it again shows the latest list without waiting
+for the server to republish. The setter clears `overlay_cache`, the layer that
+draws the underlines.
+
+**Hover messages.** `Diagnostic::contains` uses the same coverage rule as the
+underline: exclusive end, and an empty range covers the character at its start.
+`CodeEditor::diagnostics_at(position)` returns every covering diagnostic. The
+editor does not draw a tooltip itself; the demo app does it in
+`app/app_lsp.rs`:
+
+- `handle_lsp_hover_from_mouse` stores the exact pointer position
+  (`lsp_position_at_point`) in `LspHoverPending.pointer_position`, next to the
+  word-start anchor used for the server request.
+- When the hover delay ends, `process_lsp_hover_timers` formats the covering
+  diagnostics with `diagnostics_hover_markdown` ("**Warning** (clippy):
+  message", one paragraph each; the parentheses are left out without a
+  source), keeps the result in `lsp_hover_diagnostics` and shows it at
+  once, even when no server is attached.
+- On `LspEvent::Hover`, `combine_hover_text` puts the diagnostics first, then a
+  horizontal rule, then the server's text. An empty server reply keeps the
+  diagnostics instead of closing the tooltip.
+- `clear_lsp_hover` forgets `lsp_hover_diagnostics`.
+
+**Coordinates.** Ranges are in logical lines and *character* columns, with an
+exclusive end, like the rest of the editor. They are not UTF-16 offsets. The
+editor does not shift them when the text is edited; the host sends a new list.
+
+**Rendering.** `draw_diagnostics` runs in the overlay layer, for the visible
+visual lines only. `diagnostic_segment` clips a range to one visual line:
+
+- a line inside a multi-line range is underlined from its `start_col` to its
+  `end_col`, so the underline follows wrapping;
+- a reversed range (start after end) draws nothing;
+- an empty range underlines the one character at its position, or the start of
+  an empty line.
+
+The x position and width come from `calculate_segment_geometry`, the helper
+that selection rectangles also use, so CJK wide characters are measured the
+same way. The color comes from the four `Style::diagnostic_*_color` fields.
+
+### Virtual Text
+
+**Location:** `canvas_editor/virtual_text.rs` (`line_runs`), `render/text.rs`
+(`calculate_segment_geometry`, `draw_virtual_text`), `render/wrapping.rs`,
+`render/view.rs` (`create_sticky_header_row`)
+
+`VirtualText { line, column, text, color }` is text drawn before the character
+at `column` without being in the buffer. `set_virtual_text(layer, items)`
+replaces one named layer, so inlay hints and debug values can change
+independently. An empty list removes the layer, and an identical list is
+ignored.
+
+`VirtualTextLayers` keeps the items per layer in a `BTreeMap`, and rebuilds a
+per-line index sorted by column. On the same column, layers come in name order
+and items in the order given. Each change bumps `revision`, which is part of
+`VisualLinesKey`, and clears `max_content_width_cache`, `content_cache` and
+`overlay_cache`.
+
+**One geometry rule.** Column-to-x conversions go through
+`calculate_segment_geometry`, which receives the line's `(column, width)` pairs
+from `virtual_text_widths` (columns clamped to the line length):
+
+- an empty segment, such as the cursor, stays *before* the text at its column;
+- a segment with characters, such as a selection or a search match, starts
+  *after* it.
+
+The other measurements count the virtual text too:
+
+| Consumer | Behavior |
+| --- | --- |
+| Text drawing and sticky headers (`CodeEditor::line_runs`) | Splits the colored pieces at each column |
+| Click hit test (`editing/cursor.rs`) | Both sides of a piece map to the same column |
+| Wrapping (`WrappingCalculator::with_virtual_text`) | A piece is never split; the piece at a wrap point starts the next row; a piece at the end of the line counts in the width of the last character, so both wrap together |
+| Widest line (`line_display_width`) | Adds the width of every piece |
+| Scroll-to-cursor and IME position (`caret_content_x`) | Use the cursor rule above |
+
+**Toggle.** `virtual_text_enabled` (default `true`, generated getter and builder
+in `bool_options.rs`, setter in `config.rs`) gates the *display* only. Every
+consumer reads the items through `displayed_virtual_text`, which returns nothing
+while the option is off, so layout and drawing behave as if no item existed.
+`set_virtual_text` keeps storing the layers. The setter calls
+`invalidate_virtual_text_layout`, which bumps `revision` and clears the caches.
+
+**Limits.** Positions do not follow edits; the owner replaces its layer. A piece
+wider than a whole row extends past the wrap width, because virtual text is
+never split.
+
+**Demo.** The **Decorations** template (`demo-app/src/decorations.rs`) derives
+hints and [range styles](#range-styles) from the text, and replaces both layers
+after each editor event and theme change, as a host does with a language server.
+Selecting it sets the wrap column to 60, so a hint at the end of a line wraps
+visibly. The **Show inlay hints** option (`EditorToggle::VirtualText`) drives
+`set_virtual_text_enabled`.
+
+### Range Styles
+
+**Location:** `canvas_editor/range_style.rs`, `render/text.rs`,
+`render/highlighting.rs` (`scope_color`)
+
+`RangeStyle { line, start, end, color }` recolors the character columns
+`start..end` of a logical line. `set_range_styles(layer, styles)` follows the
+same layer model as [Virtual Text](#virtual-text). Empty ranges are dropped from
+the per-line index.
+
+A style never changes a width, so the cursor, selection, hit testing and
+wrapping need no update, and no layout cache is involved. A change only clears
+`content_cache`.
+
+**Rendering.** `CodeEditor::line_runs` first collects the `(start, end, color)`
+pieces of a visual line from the syntax highlighting. `apply_range_styles` then
+applies each style in paint order and splits a piece where a style starts or
+ends inside it. Later styles therefore win: layers in name order, then styles in
+the order given. `merge_virtual_text` places virtual text between the resulting
+pieces. The canvas and the sticky headers draw the same `LineRun` list. When
+visible whitespace is on, canvas whitespace glyphs keep
+`Style::whitespace_color`.
+
+**`scope_color(scope)`** lets a host color its ranges like the rest of the text.
+It checks `Style::token_colors` first, and returns that override as given. It
+then asks the resolved syntax theme, and returns `None` when the theme has no
+foreground for the scope or when that color does not contrast with the editor
+background.
+
+### Scrollbars
+
+**Location:** `render/view.rs` (`canvas_scrollbar`, `scroller_alpha`,
+`canvas_scrollbar_style`)
+
+Both canvas scrollbars are an 8 px rail (`SCROLLBAR_WIDTH`) with a 6 px pill
+scroller (`SCROLLER_WIDTH`), 2 px from the editor edge (`SCROLLBAR_MARGIN`).
+The scroller color is `Style::scroller_color`; `scroller_alpha` scales its alpha
+from the `scrollable::Status`:
+
+| Status | Alpha factor |
+| --- | --- |
+| `Active` (pointer away from the editor) | 0.6 |
+| `Hovered` over the editor | 1.0 |
+| `Hovered` over this scrollbar, or `Dragged` | 1 / 0.6, clamped to opaque |
+
+The corner radius is larger than the scroller width; the renderer caps it at
+half the width, which gives the pill shape.
 
 ### Scroll-to-Cursor
 
@@ -1416,6 +1738,12 @@ pub(crate) fn scroll_to_cursor(&self) -> Task<Message> {
 The same rule governs paging: `page_up()` / `page_down()` move by
 `viewport_height / line_height` **visual rows**, not logical lines
 (`editing/cursor.rs`). Any new viewport arithmetic belongs in visual-row space.
+
+**Horizontal position.** Without wrapping, `scroll_to_cursor()` takes the cursor's
+x from `caret_content_x()`, which counts displayed
+[virtual text](#virtual-text). The IME position uses the same method. Measuring
+the characters before the cursor alone would place the caret too far left on a
+line with inlay hints.
 
 **Smart margins:** 2 rows of padding to prevent cursor at edge
 
@@ -1526,6 +1854,11 @@ fn recalculate_char_dimensions(&mut self, renderer: &Renderer) {
 - Widths are recalculated whenever font or font size changes
 - Uses actual font metrics from Iced's text measurement API
 - Fallback values ensure robustness (narrow = font_size/2, wide = font_size)
+- The wide measurement usually starts a fallback-font search (most code fonts
+  have no CJK glyphs), so it is cached process-wide per font and size
+  (`cached_wide_char_width`). Each entry stores the narrow width measured with
+  it; the cheap narrow glyph is measured every time, and a mismatch (typically
+  a font loaded after the first measurement) re-measures the wide glyph.
 
 #### Unicode Width Detection
 
@@ -1751,6 +2084,7 @@ pub enum LspEvent {
     Completion { items: Vec<String> },
     Definition { uri: String, range: LspRange },
     Formatting { uri: String, edits: Vec<LspTextChange> },
+    Diagnostics { uri: String, diagnostics: Vec<Diagnostic> },
     Progress { token, server_key, title, message, percentage, done },
     Log { server_key, message },
 }
@@ -1759,6 +2093,8 @@ pub enum LspEvent {
 Server configurations (command, arguments, language IDs) live in `lsp/process/config.rs` and are keyed by a short string such as `"lua-language-server"` or `"rust-analyzer"`.
 
 **UTF-16 conversion:** LSP uses UTF-16 character offsets while the editor works in UTF-8. `TextModel` inside `LspProcessClient` mirrors the document content and converts positions before every request (`to_utf16_position`), and back again for replies whose payload is in document coordinates (`to_char_position`, used by the formatting response). A pending request therefore records the document URI alongside its kind: a JSON-RPC response carries only the request id, so the mirror to translate against can only be found through that.
+
+**Server notifications:** `handle_server_notification` (`process/protocol.rs`) dispatches `$/progress` to `LspEvent::Progress` and `textDocument/publishDiagnostics` to `LspEvent::Diagnostics`. Diagnostic ranges are converted with the mirror of the document named by the notification's `uri`; a notification for a document the client has not opened is dropped, because its columns cannot be converted. A missing or unknown severity maps to `Error`, so a diagnostic is never hidden. `message` defaults to an empty string, and a blank or missing `source` becomes `None`. An entry without a valid range is skipped. An empty list is still emitted: it is how a server clears a document. The `initialize` request advertises `textDocument.publishDiagnostics`.
 
 ### Layer 3 — `LspOverlayState` + `view_lsp_overlay` (`canvas_editor/lsp/process/overlay.rs`)
 
@@ -1794,16 +2130,42 @@ The batch becomes one `CompositeCommand` (a `DeleteRangeCommand` plus an `Insert
 - the cursor keeps its `(line, column)`, clamped, and any selection is dropped;
 - an **overlapping** batch is refused outright (returns `false`, buffer untouched): LSP forbids it, and applying one would silently corrupt the text.
 
+### Document synchronization (`canvas_editor/lsp/sync.rs`)
+
+Changes are queued in `lsp_pending_changes` and flushed to `did_change` by
+`lsp_flush_pending_changes`. Two paths fill the queue:
+
+- `enqueue_incremental_lsp_change` sends a bounded line-range replacement
+  captured before a normal editor command (typing, Enter, ...). To stay
+  O(edit size), it does not rewrite the shadow copy `lsp_shadow_text`; it marks
+  the shadow stale (`lsp_shadow_is_current = false`).
+- `enqueue_lsp_change` serializes the buffer. With a current shadow, it sends
+  the diff from `compute_text_change`. With a stale shadow (for example
+  `apply_lsp_text_edits` right after typing), it sends one change that replaces
+  the whole document. That range ends at the *synced extent*:
+  `lsp_synced_line_count` and `lsp_synced_last_line_len`, updated by
+  `update_lsp_synced_extent` after every queued change.
+
+The extent must describe the document the server holds, which is
+`TextBuffer::to_string()`. When the buffer has a trailing newline, that text
+has one more, empty line after the buffer's last line. The extent then ends at
+that line (`line_count + 1`, length 0). If it stopped at the buffer's last line,
+the old final newline would survive after the new text, and the server's copy
+would gain one empty line with every full replacement.
+
 ### Event flow
 
 ```
 User moves mouse  →  CodeEditor emits MouseHover(point)
                   →  App calls editor.lsp_hover_anchor_at_point()
+                     and editor.lsp_position_at_point() (exact pointer)
                   →  LspHoverPending queued (`LSP_HOVER_REQUEST_DELAY_MS` delay)
-                  →  Tick fires: editor.lsp_request_hover_at_position()
+                  →  Tick fires: editor.diagnostics_at(pointer) is formatted
+                     and shown at once when not empty
+                  →  editor.lsp_request_hover_at_position()
                   →  LspProcessClient sends hover request to server
                   →  Server replies → LspEvent::Hover { text }
-                  →  App calls overlay.show_hover(text)
+                  →  App calls overlay.show_hover(diagnostics + text)
                   →  view_lsp_overlay() renders the tooltip
 
 User types char   →  CodeEditor emits CharacterInput
@@ -1819,6 +2181,13 @@ User saves file   →  App calls editor.lsp_request_formatting()
                   →  App writes the formatted file to disk
                   (a server that does not answer in time is given up on,
                    and the file is written unformatted)
+
+Server analyses  →  publishDiagnostics notification
+                  →  LspProcessClient converts UTF-16 columns with the mirror
+                  →  LspEvent::Diagnostics { uri, diagnostics }
+                  →  App finds the tab whose editor.lsp_document_uri() == uri
+                  →  editor.set_diagnostics(diagnostics)
+                  →  overlay layer draws the wavy underlines
 ```
 
 ## Performance Considerations
@@ -1858,6 +2227,12 @@ let spans = self.highlighted_line_cached(logical_line, syntax, theme, syntax_set
 - Typing re-highlights only from the edited line down, not from the top of the file.
 - Character→byte conversions in the draw loop use `char_range_to_byte_range()` (single pass) instead of repeated `char_indices().nth()` (`O(n)` per boundary).
 - `highlight_line_spans()` (independent, single-line) is retained for tests and benchmarks.
+- Catch-up is bounded per content frame by `HIGHLIGHT_LINES_PER_FRAME` and by the
+  `HIGHLIGHT_TIME_PER_FRAME` wall-clock budget (8 ms, clock read every
+  `HIGHLIGHT_CLOCK_CHECK_INTERVAL` lines). A line count alone cannot bound
+  frame time: a debug build is about ten times slower than release. Only the
+  lines actually parsed are charged, and `highlight_catch_up_pending` schedules
+  the next frame until the target line is reached.
 
 **Future improvements:**
 
@@ -1878,6 +2253,12 @@ Lines live around a movable gap (see [TextBuffer](#2-textbuffer-buffermodrs)).
   part of the file. Consecutive typing does not pay it.
 - O(n) for inserting inside a line, where n is the *line* length — a `String`
   splice, unaffected by file size.
+- Pasting, and deleting a range, splice whole line segments (`insert_text_at`
+  and `delete_range_at` in `editing/command/edit.rs`), shared by
+  `InsertTextCommand` and `DeleteRangeCommand` and their undo. A
+  per-character loop rescans the line for a char-to-byte index on every
+  character, which made a 200k-character line (minified JSON) take 247 ms to
+  paste and 473 ms to undo; both now take well under a millisecond.
 
 **Sufficient for:**
 
@@ -1948,11 +2329,11 @@ notice the regression exists at the right level.
 
 | Level | Where | Count | Answers |
 |---|---|---|---|
-| Unit | `#[cfg(test)] mod tests` beside the code | 688 | Is this function correct? |
-| Doctest | `# Example` blocks on public items | 240 | Is the documented usage real and still compiling? |
-| Handler | `demo-app/src/{app,ui}` tests | 70 | Does `update()` do the right thing with this `Message`? |
-| Interface | `demo-app/src/ui_tests/` | 74 | Does any widget actually *emit* that `Message`? |
-| Integration | `iced-code-editor/tests/` | 13 | Does the public API work from outside the crate? |
+| Unit | `#[cfg(test)] mod tests` beside the code | 885 | Is this function correct? |
+| Doctest | `# Example` blocks on public items | 283 | Is the documented usage real and still compiling? |
+| Handler | `demo-app/src` tests outside `ui_tests/` | 99 | Does `update()` do the right thing with this `Message`? |
+| Interface | `demo-app/src/ui_tests/` | 82 | Does any widget actually *emit* that `Message`? |
+| Integration | `iced-code-editor/tests/` | 16 | Does the public API work from outside the crate? |
 
 ### Unit Tests
 
@@ -1994,7 +2375,7 @@ clicks and types on the actual widgets, feeds the resulting messages back into
 `update`, and asserts both on the state and on what the next render shows:
 
 - `chrome.rs` (11) — toolbar, status bar, tabs
-- `dialogs.rs` (23) — search, go-to-line, command palette, context menu
+- `dialogs.rs` (31) — search, go-to-line, command palette, context menu
 - `editing.rs` (37) — typing, selection, clipboard, navigation keys
 - `sticky_scroll.rs` (3) — pinned headers and click-to-jump
 
@@ -2012,6 +2393,9 @@ anything it touches is genuinely reachable by a host application:
 
 - `vim_command_line.rs` (6), `vim_counted_commands.rs` (4),
   `vim_toggle_shortcut.rs` (3)
+- `context_menu_events.rs` (3): right-click routing through the real widget
+  tree with the `iced_test` simulator, plus a left-click control test proving
+  the harness delivers presses
 
 `simple-example/` is not a test, but it fails the build if the minimal
 embedding stops compiling, which serves a similar purpose.
@@ -2032,7 +2416,7 @@ cursor to line 30 instead of leaving it at 0 before the host-passthrough fix.
 ### Running Tests
 
 ```bash
-# Run all tests: 688 unit + 144 demo-app + 13 integration + 240 doctests
+# Run all tests: 885 unit + 181 demo-app + 16 integration + 283 doctests
 cargo test --workspace --all-features
 
 # Run with output
@@ -2059,6 +2443,9 @@ Performance-critical hot paths are benchmarked with [criterion](https://github.c
 | `calculate_visual_lines_10k` | Line wrapping (`WrappingCalculator`) |
 | `compute_foldable_regions_10k` | Fold-region detection |
 | `find_matches_10k` | Search across the buffer |
+| `paste_source_20k_lines`, `paste_single_line_200k_chars` | Pasting through `InsertTextCommand` |
+| `undo_paste_*` | Undoing those pastes |
+| `new_editor_with_font_size` | Building a configured editor (glyph-width measurement) |
 
 **Feature gate:** These functions are internal, so they are exposed to the benchmark crate through the hidden `bench_support` module (`canvas_editor/bench_support.rs`, re-exported from `lib.rs`). Both the module and the `[[bench]]` target are gated behind the `bench` feature (`required-features = ["bench"]`), so the benchmarks are invisible to normal builds and to the public API.
 
@@ -2070,7 +2457,14 @@ cargo bench -p iced-code-editor --features bench
 
 # Run a single benchmark by name
 cargo bench -p iced-code-editor --features bench -- highlight_line_spans
+
+# Named baselines need the criterion target named explicitly
+cargo bench -p iced-code-editor --features bench --bench editor_benchmarks -- --save-baseline before
+cargo bench -p iced-code-editor --features bench --bench editor_benchmarks -- --baseline before
 ```
+
+Comparing against a baseline that lacks one of the selected benchmarks makes
+criterion panic, so filter the names (a regex after `--`) when the set changed.
 
 criterion stores results under `target/criterion/` and automatically reports the delta against the previous run, so the workflow is: benchmark once to establish a baseline, make a change, then benchmark again to see the regression or improvement. When `gnuplot` is unavailable, criterion falls back to the bundled `plotters` backend for the HTML reports.
 
@@ -2125,6 +2519,12 @@ self.overlay_cache.clear();
 // Buffer / syntax / theme / wrap / fold changed → both layers
 self.content_cache.clear();
 self.overlay_cache.clear();
+
+// Range styles changed → colors only, the text layer alone
+self.content_cache.clear();
+
+// Virtual text changed or toggled → both layers and the layout caches
+self.invalidate_virtual_text_layout();
 ```
 
 ### 3. Command History Grouping
@@ -2274,15 +2674,20 @@ actually mutates the buffer.
 
 ### 8. InsertTextCommand Cursor Override vs. Undo
 
-**Problem:** `InsertTextCommand::with_cursor_after()` (`editing/command/edit.rs`) lets a command
+**Problem (historical):** `InsertTextCommand::with_cursor_after()` (`editing/command/edit.rs`) lets a command
 override where the cursor rests after `execute()` — used by auto-close bracket
 insertion to leave the cursor *between* the two inserted characters instead of after
-them. But `InsertTextCommand::undo()` assumes the opposite: it walks backward from
+them. `InsertTextCommand::undo()` used to walk backward from
 `cursor_after`, deleting one character per step via `buffer.delete_char()` (a
 backspace-style delete of the character *before* the given column). That walk is only
 correct when `cursor_after` sits *after* the whole inserted string. Overriding it to a
-position *inside* the string (e.g. between `(` and `)`) makes undo delete the wrong
+position *inside* the string (e.g. between `(` and `)`) made undo delete the wrong
 character and leave one of the pair behind.
+
+**Now:** `undo()` removes the span from the insertion point to `insert_end` (the
+real end of the inserted text, independent of `cursor_after`) in one
+`delete_range_at` splice, so an overridden cursor can no longer corrupt undo.
+The per-character commands below are still the pattern in use.
 
 **Solution:** When the resting cursor must land inside the inserted text, don't use a
 single `InsertTextCommand` with an overridden cursor. Push one `InsertCharCommand` per

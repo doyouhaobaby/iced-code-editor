@@ -25,8 +25,9 @@ pub use editing::history::CommandHistory;
 use features::{command_palette, folding, goto_line, search, vim};
 use metrics::{
     CACHE_WINDOW_MARGIN_MULTIPLIER, CHAR_WIDTH, CURSOR_BLINK_INTERVAL,
-    FONT_SIZE, GUTTER_WIDTH, HIGHLIGHT_LINES_PER_FRAME, LINE_HEIGHT, TAB_WIDTH,
-    compare_floats, indent_width, measure_char_width, measure_text_width,
+    FONT_SIZE, HIGHLIGHT_CLOCK_CHECK_INTERVAL, HIGHLIGHT_LINES_PER_FRAME,
+    HIGHLIGHT_TIME_PER_FRAME, LINE_HEIGHT, TAB_WIDTH, compare_floats,
+    indent_width, measure_char_width, measure_text_width,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -35,8 +36,46 @@ use web_time::Instant;
 /// Global counter for generating unique editor IDs (starts at 1)
 static EDITOR_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// ID of the currently focused editor (0 = no editor focused)
+/// ID of the currently focused editor (0 = no editor focused).
+///
+/// Iced runs on one thread, so a process-wide slot is the right scope in a
+/// real application.
+#[cfg(not(test))]
 static FOCUSED_EDITOR_ID: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// ID of the currently focused editor (0 = no editor focused), per thread.
+    ///
+    /// libtest runs each unit test on its own thread. With a process-wide
+    /// slot, a test calling `request_focus()` steals focus from a test
+    /// running in parallel, which then silently drops its keyboard input.
+    static FOCUSED_EDITOR_ID: AtomicU64 = const { AtomicU64::new(0) };
+}
+
+/// Returns the ID of the currently focused editor (0 = no editor focused).
+#[cfg(not(test))]
+pub(crate) fn focused_editor_id() -> u64 {
+    FOCUSED_EDITOR_ID.load(Ordering::Relaxed)
+}
+
+/// Returns the ID of the currently focused editor (0 = no editor focused).
+#[cfg(test)]
+pub(crate) fn focused_editor_id() -> u64 {
+    FOCUSED_EDITOR_ID.with(|id| id.load(Ordering::Relaxed))
+}
+
+/// Records `editor_id` as the focused editor (0 clears focus).
+#[cfg(not(test))]
+pub(crate) fn set_focused_editor_id(editor_id: u64) {
+    FOCUSED_EDITOR_ID.store(editor_id, Ordering::Relaxed);
+}
+
+/// Records `editor_id` as the focused editor (0 clears focus).
+#[cfg(test)]
+pub(crate) fn set_focused_editor_id(editor_id: u64) {
+    FOCUSED_EDITOR_ID.with(|id| id.store(editor_id, Ordering::Relaxed));
+}
 
 // Re-export submodules
 #[cfg(feature = "bench")]
@@ -45,17 +84,23 @@ pub mod bench_support;
 mod bool_options;
 mod caches;
 mod config;
+mod diagnostics;
 mod editing;
 pub(crate) mod features;
 mod focus;
 mod input;
 pub mod lsp;
 mod metrics;
+mod range_style;
 mod render;
+mod virtual_text;
 
 pub use features::context_menu::{ContextMenuEntry, ContextMenuItem};
 pub use features::vim::VimMode;
-#[derive(Debug, Clone)]
+pub use range_style::RangeStyle;
+pub use render::highlighting::{SyntaxRegistrationError, register_syntaxes};
+pub use virtual_text::VirtualText;
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ImePreedit {
     pub(crate) content: String,
     pub(crate) selection: Option<Range<usize>>,
@@ -169,6 +214,14 @@ pub struct CodeEditor {
     pub(crate) wrap_column: Option<usize>,
     /// Whether code folding (collapse/expand blocks) is enabled.
     pub(crate) folding_enabled: bool,
+    /// When fold markers are drawn in the gutter.
+    pub(crate) fold_markers: folding::FoldMarkers,
+    /// Which side of the line numbers the fold-marker column sits on.
+    pub(crate) fold_marker_position: folding::FoldMarkerPosition,
+    /// Whether the pointer is over the gutter, for
+    /// [`folding::FoldMarkers::OnGutterHover`]. Updated from canvas events,
+    /// which only get `&self`.
+    pub(crate) gutter_hovered: Cell<bool>,
     /// Header line indices of regions that are currently collapsed.
     pub(crate) collapsed_folds: HashSet<usize>,
     /// Monotonic revision counter for fold state.
@@ -181,6 +234,12 @@ pub struct CodeEditor {
         RefCell<Option<(u64, Rc<Vec<folding::FoldRegion>>)>>,
     /// Search state
     pub(crate) search_state: search::SearchState,
+    /// Diagnostic ranges underlined in the text.
+    pub(crate) diagnostics: Vec<lsp::Diagnostic>,
+    /// Text drawn in the lines without being in the buffer (inlay hints).
+    pub(crate) virtual_text: virtual_text::VirtualTextLayers,
+    /// Colors given to ranges of the text, by layer.
+    pub(crate) range_styles: range_style::RangeStyleLayers,
     /// Custom entries displayed before the built-in context-menu actions.
     custom_context_menu_entries: Vec<ContextMenuEntry>,
     /// Whether the built-in editing actions are shown in the context menu.
@@ -213,6 +272,12 @@ pub struct CodeEditor {
     pub(crate) show_indent_guides: bool,
     /// Whether inline color-preview swatches are drawn next to color literals.
     pub(crate) show_color_previews: bool,
+    /// Whether diagnostics are underlined and reported by `diagnostics_at`.
+    /// The list itself is kept while this is off.
+    pub(crate) diagnostics_enabled: bool,
+    /// Whether virtual text is displayed. The layers are kept while this is
+    /// off.
+    pub(crate) virtual_text_enabled: bool,
     /// Whether the matching-bracket/quote-pair highlight overlay is enabled.
     pub(crate) bracket_match_highlight_enabled: bool,
     /// Whether bracket-pair colorization (rainbow brackets) is enabled.
@@ -257,6 +322,8 @@ pub struct CodeEditor {
     pub(crate) font: iced::Font,
     /// IME pre-edit state (for CJK input)
     pub(crate) ime_preedit: Option<ImePreedit>,
+    /// Position of the composition in the cached canvas geometry.
+    ime_drawn_position: Cell<Option<(usize, usize)>>,
     /// Font size in pixels
     pub(crate) font_size: f32,
     /// Full character width (wide chars like CJK) in pixels
@@ -306,6 +373,14 @@ pub struct CodeEditor {
     /// Remaining syntax lines that may be parsed during the current content
     /// render. `usize::MAX` keeps direct non-render uses (notably tests) uncapped.
     pub(crate) highlight_lines_remaining: Cell<usize>,
+    /// Instant after which the current content render stops parsing new
+    /// syntax lines (see [`HIGHLIGHT_TIME_PER_FRAME`]). `None` outside a
+    /// content render, which keeps other callers (sticky headers, tests)
+    /// unbounded in time.
+    pub(crate) highlight_deadline: Cell<Option<Instant>>,
+    /// Set when a highlight request could not be served because a frame
+    /// budget ran out, so the canvas schedules another frame to carry on.
+    pub(crate) highlight_catch_up_pending: Cell<bool>,
     /// Sequential per-line bracket-nesting-depth cache (see [`BracketDepthCache`]),
     /// used by bracket-pair colorization. Stored behind a `RefCell` for the same
     /// reason as `highlight_cache`: it is memoized during rendering (`&self`).
@@ -345,7 +420,12 @@ pub struct CodeEditor {
 /// let _ = editor.update(&Message::Undo);
 /// assert_eq!(editor.content(), "hello");
 /// ```
+///
+/// The enum is `#[non_exhaustive]`: new editor features add variants, so a
+/// host `match` on it must keep a wildcard arm, typically forwarding the
+/// message back to [`CodeEditor::update`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Message {
     /// Character typed
     CharacterInput(char),
@@ -512,6 +592,10 @@ pub enum Message {
     ImeClosed,
     /// Alt+Click: add a new cursor at the given canvas position
     AltClick(iced::Point),
+    /// Shift+Click: extend the primary selection from its anchor (or from the
+    /// caret when nothing is selected) to the given canvas position. Focus and
+    /// drag tracking behave as for [`Message::MouseClick`].
+    ShiftClick(iced::Point),
     /// Ctrl+Alt+Up: add a cursor on the line above the primary cursor
     AddCursorAbove,
     /// Ctrl+Alt+Down: add a cursor on the line below the primary cursor
@@ -659,7 +743,7 @@ impl CodeEditor {
 
         // Give focus to the first editor created (ID == 1)
         if editor_id == 1 {
-            FOCUSED_EDITOR_ID.store(editor_id, Ordering::Relaxed);
+            set_focused_editor_id(editor_id);
         }
 
         let mut editor = Self {
@@ -690,10 +774,16 @@ impl CodeEditor {
             indent_style: IndentStyle::Spaces(4),
             wrap_column: None,
             folding_enabled: true,
+            fold_markers: folding::FoldMarkers::default(),
+            fold_marker_position: folding::FoldMarkerPosition::default(),
+            gutter_hovered: Cell::new(false),
             collapsed_folds: HashSet::new(),
             fold_revision: 0,
             foldable_regions_cache: RefCell::new(None),
             search_state: search::SearchState::new(),
+            diagnostics: Vec::new(),
+            virtual_text: virtual_text::VirtualTextLayers::default(),
+            range_styles: range_style::RangeStyleLayers::default(),
             custom_context_menu_entries: Vec::new(),
             default_context_menu_enabled: true,
             reveal_in_file_manager_enabled: false,
@@ -710,6 +800,8 @@ impl CodeEditor {
             show_whitespace: true,
             show_indent_guides: true,
             show_color_previews: true,
+            diagnostics_enabled: true,
+            virtual_text_enabled: true,
             bracket_match_highlight_enabled: true,
             bracket_pair_colorization_enabled: true,
             sticky_scroll_enabled: true,
@@ -730,6 +822,7 @@ impl CodeEditor {
             last_click: Cell::new(None),
             font: iced::Font::MONOSPACE,
             ime_preedit: None,
+            ime_drawn_position: Cell::new(None),
             font_size: FONT_SIZE,
             full_char_width: CHAR_WIDTH * 2.0,
             line_height: LINE_HEIGHT,
@@ -745,6 +838,8 @@ impl CodeEditor {
             resolved_syntax: RefCell::new(None),
             highlight_cache: RefCell::new(None),
             highlight_lines_remaining: Cell::new(usize::MAX),
+            highlight_deadline: Cell::new(None),
+            highlight_catch_up_pending: Cell::new(false),
             bracket_depth_cache: RefCell::new(BracketDepthCache::new()),
             pre_edit_line: 0,
             pre_edit_last_line: 0,
@@ -845,6 +940,7 @@ impl CodeEditor {
         self.buffer = TextBuffer::new(content);
         self.cursors.set_single((0, 0));
         self.vim_state.reset();
+        self.ime_preedit = None;
         self.horizontal_scroll_offset = 0.0;
         self.is_dragging = false;
         self.viewport_scroll = 0.0;

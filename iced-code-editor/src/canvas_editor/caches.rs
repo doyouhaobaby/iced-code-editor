@@ -3,15 +3,15 @@
 //! content-width index used to size the horizontal scrollbar.
 
 use iced::Color;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use syntect::highlighting::{HighlightState, Theme};
 use syntect::parsing::{ParseState, SyntaxReference};
 
 use crate::buffer::TextBuffer;
+use crate::canvas_editor::CodeEditor;
 use crate::canvas_editor::features::bracket_match;
 use crate::canvas_editor::render::wrapping;
-use crate::canvas_editor::{CodeEditor, measure_text_width};
 
 /// Memoized outcome of resolving an editor's syntax identifier and theme to a
 /// syntect grammar and token palette.
@@ -26,6 +26,8 @@ pub(crate) struct ResolvedSyntax {
     /// Whether it was resolved against a dark editor background, which selects
     /// the dark token palette.
     dark_background: bool,
+    /// The syntect theme name the style requested, if any.
+    theme_name: Option<&'static str>,
     /// The resolved grammar, `None` when syntect ships none at all.
     reference: Option<&'static SyntaxReference>,
     /// The resolved token palette, `None` when the theme set is empty.
@@ -39,15 +41,23 @@ impl ResolvedSyntax {
     ///
     /// * `syntax` - Syntax identifier that was resolved.
     /// * `dark_background` - Whether the editor background is dark.
+    /// * `theme_name` - The syntect theme name the style requested, if any.
     /// * `reference` - The grammar the identifier resolved to.
-    /// * `theme` - The token palette the background selected.
+    /// * `theme` - The token palette that was selected.
     pub(crate) fn new(
         syntax: &str,
         dark_background: bool,
+        theme_name: Option<&'static str>,
         reference: Option<&'static SyntaxReference>,
         theme: Option<&'static Theme>,
     ) -> Self {
-        Self { syntax: syntax.to_string(), dark_background, reference, theme }
+        Self {
+            syntax: syntax.to_string(),
+            dark_background,
+            theme_name,
+            reference,
+            theme,
+        }
     }
 
     /// Returns the memoized resolution when it still matches both inputs.
@@ -56,17 +66,21 @@ impl ResolvedSyntax {
     ///
     /// * `syntax` - Syntax identifier being resolved now.
     /// * `dark_background` - Whether the editor background is dark now.
+    /// * `theme_name` - The syntect theme name the style requests now.
     ///
     /// # Returns
     ///
-    /// The grammar and palette, or `None` when either input has changed.
+    /// The grammar and palette, or `None` when any input has changed.
     pub(crate) fn get(
         &self,
         syntax: &str,
         dark_background: bool,
+        theme_name: Option<&'static str>,
     ) -> Option<(Option<&'static SyntaxReference>, Option<&'static Theme>)>
     {
-        (self.syntax == syntax && self.dark_background == dark_background)
+        (self.syntax == syntax
+            && self.dark_background == dark_background
+            && self.theme_name == theme_name)
             .then_some((self.reference, self.theme))
     }
 }
@@ -85,12 +99,21 @@ pub(crate) struct VisualLinesKey {
     fold_revision: u64,
     full_char_width_bits: u32,
     char_width_bits: u32,
+    virtual_text_revision: u64,
 }
 
 pub(crate) struct VisualLinesCache {
     pub(crate) key: VisualLinesKey,
+    ime: Option<ImeWrap>,
     visual_lines: Rc<Vec<wrapping::VisualLine>>,
     buffer_line_count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImeWrap {
+    line: usize,
+    col: usize,
+    width_bits: u32,
 }
 
 /// Per-line widths plus a counted ordered index for O(log n) max updates.
@@ -307,13 +330,7 @@ impl CodeEditor {
             .is_none_or(|existing| existing.revision != self.buffer_revision)
         {
             let line_widths: Vec<f32> = (0..self.buffer.line_count())
-                .map(|line| {
-                    measure_text_width(
-                        self.buffer.line(line),
-                        self.full_char_width,
-                        self.char_width,
-                    )
-                })
+                .map(|line| self.line_display_width(line))
                 .collect();
             let mut width_counts = BTreeMap::new();
             for width in &line_widths {
@@ -327,8 +344,15 @@ impl CodeEditor {
         }
 
         let gutter = self.gutter_width();
-        let max_line_width =
+        let mut max_line_width =
             cache.as_ref().map_or(0.0, MaxContentWidthCache::max_width);
+        if let Some(((line, _), preedit)) = self.active_ime_preedit()
+            && let Some(&line_width) =
+                cache.as_ref().and_then(|cache| cache.line_widths.get(line))
+        {
+            max_line_width = max_line_width
+                .max(line_width + self.measure_text_width(&preedit.content));
+        }
 
         // gutter + left padding + text + right margin
         gutter + 5.0 + max_line_width + 20.0
@@ -365,22 +389,52 @@ impl CodeEditor {
             fold_revision: self.fold_revision,
             full_char_width_bits: self.full_char_width.to_bits(),
             char_width_bits: self.char_width.to_bits(),
+            virtual_text_revision: self.virtual_text.revision,
         };
 
         let mut cache = self.visual_lines_cache.borrow_mut();
-        if let Some(existing) = cache.as_ref()
+        let ime = self.ime_wrap();
+        if let Some(existing) = cache.as_mut()
             && existing.key == key
         {
+            if existing.ime != ime {
+                // Rewrap just the rows touched by the composition so updates
+                // from the input method stay local in large documents.
+                let old_line = existing.ime.map(|ime| ime.line);
+                let new_line = ime
+                    .map(|ime| ime.line)
+                    .filter(|line| Some(*line) != old_line);
+                let visual_lines = Rc::make_mut(&mut existing.visual_lines);
+                for line in old_line.into_iter().chain(new_line) {
+                    let start = visual_lines
+                        .partition_point(|row| row.logical_line < line);
+                    let end = visual_lines
+                        .partition_point(|row| row.logical_line <= line);
+                    if start == end {
+                        continue;
+                    }
+                    let calculator = self
+                        .wrapping_settings()
+                        .with_virtual_text(HashMap::from([(
+                            line,
+                            self.virtual_text_widths(line),
+                        )]));
+                    let rows = calculator.calculate_visual_lines_range(
+                        &self.buffer,
+                        viewport_width,
+                        self.gutter_width(),
+                        &HashSet::new(),
+                        line..line + 1,
+                    );
+                    visual_lines.splice(start..end, rows);
+                }
+                existing.ime = ime;
+            }
             return existing.visual_lines.clone();
         }
 
         let hidden = self.hidden_lines_set();
-        let wrapping_calc = wrapping::WrappingCalculator::new(
-            self.wrap_enabled,
-            self.wrap_column,
-            self.full_char_width,
-            self.char_width,
-        );
+        let wrapping_calc = self.wrapping_calculator();
         let visual_lines = wrapping_calc.calculate_visual_lines(
             &self.buffer,
             viewport_width,
@@ -391,10 +445,20 @@ impl CodeEditor {
 
         *cache = Some(VisualLinesCache {
             key,
+            ime,
             visual_lines: visual_lines.clone(),
             buffer_line_count: self.buffer.line_count(),
         });
         visual_lines
+    }
+
+    fn ime_wrap(&self) -> Option<ImeWrap> {
+        let ((line, col), preedit) = self.active_ime_preedit()?;
+        self.wrap_enabled.then(|| ImeWrap {
+            line,
+            col,
+            width_bits: self.measure_text_width(&preedit.content).to_bits(),
+        })
     }
 
     /// Rebuilds only the logical-line slice affected by the latest edit.
@@ -449,6 +513,18 @@ impl CodeEditor {
                 .min(new_line_count)
         };
 
+        let ime = self.ime_wrap();
+        if cache
+            .ime
+            .is_some_and(|ime| !(start_line..old_end_line).contains(&ime.line))
+            || ime.is_some_and(|ime| {
+                !(start_line..new_end_line).contains(&ime.line)
+            })
+        {
+            *cache_guard = None;
+            return;
+        }
+
         let prefix_end = cache
             .visual_lines
             .partition_point(|visual| visual.logical_line < start_line);
@@ -456,12 +532,7 @@ impl CodeEditor {
             .visual_lines
             .partition_point(|visual| visual.logical_line < old_end_line);
 
-        let wrapping_calc = wrapping::WrappingCalculator::new(
-            self.wrap_enabled,
-            self.wrap_column,
-            self.full_char_width,
-            self.char_width,
-        );
+        let wrapping_calc = self.wrapping_calculator();
         let changed_visual_lines = wrapping_calc.calculate_visual_lines_range(
             &self.buffer,
             f32::from_bits(cache.key.viewport_width_bits),
@@ -500,6 +571,7 @@ impl CodeEditor {
         }
 
         cache.key.buffer_revision = self.buffer_revision;
+        cache.ime = ime;
         cache.buffer_line_count = new_line_count;
     }
 
@@ -541,13 +613,7 @@ impl CodeEditor {
         };
         let old_widths = cache.line_widths[start_line..old_end_line].to_vec();
         let new_widths: Vec<f32> = (start_line..new_end_line)
-            .map(|line| {
-                measure_text_width(
-                    self.buffer.line(line),
-                    self.full_char_width,
-                    self.char_width,
-                )
-            })
+            .map(|line| self.line_display_width(line))
             .collect();
 
         for width in old_widths {
@@ -567,22 +633,26 @@ mod tests {
     use crate::canvas_editor::Message;
 
     #[test]
-    fn test_resolved_syntax_hits_only_on_both_keys() {
+    fn test_resolved_syntax_hits_only_on_all_keys() {
         let editor = CodeEditor::new("fn main() {}", "rs");
         let (_, reference, theme) = editor.resolve_syntax();
-        let resolved = ResolvedSyntax::new("rs", true, reference, theme);
+        let resolved = ResolvedSyntax::new("rs", true, None, reference, theme);
 
         assert!(
-            resolved.get("rs", true).is_some(),
-            "the same identifier and background must hit"
+            resolved.get("rs", true, None).is_some(),
+            "the same identifier, background and theme name must hit"
         );
         assert!(
-            resolved.get("lua", true).is_none(),
+            resolved.get("lua", true, None).is_none(),
             "a different syntax identifier must miss"
         );
         assert!(
-            resolved.get("rs", false).is_none(),
+            resolved.get("rs", false, None).is_none(),
             "a background lightness flip must miss: it selects another palette"
+        );
+        assert!(
+            resolved.get("rs", true, Some("InspiredGitHub")).is_none(),
+            "a requested theme name must miss: it selects another palette"
         );
     }
 
@@ -596,11 +666,9 @@ mod tests {
 
         let _ = editor.resolve_syntax();
         assert!(
-            editor
-                .resolved_syntax
-                .borrow()
-                .as_ref()
-                .is_some_and(|resolved| resolved.get("rs", true).is_some()),
+            editor.resolved_syntax.borrow().as_ref().is_some_and(|resolved| {
+                resolved.get("rs", true, None).is_some()
+            }),
             "the first resolution must be memoized under its own key"
         );
 
@@ -608,11 +676,9 @@ mod tests {
         // serve the previous grammar.
         editor.set_syntax("lua");
         assert!(
-            editor
-                .resolved_syntax
-                .borrow()
-                .as_ref()
-                .is_some_and(|resolved| resolved.get("lua", true).is_none()),
+            editor.resolved_syntax.borrow().as_ref().is_some_and(|resolved| {
+                resolved.get("lua", true, None).is_none()
+            }),
             "the stale entry must not answer for the new identifier"
         );
         assert_eq!(editor.syntax_name(), "Lua");

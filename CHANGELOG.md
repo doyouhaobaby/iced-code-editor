@@ -7,7 +7,250 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing yet.
+### Security
+
+- chore: `.cargo/audit.toml` drops the ignores for the two `quick-xml`
+  advisories (RUSTSEC-2026-0194, RUSTSEC-2026-0195), which no longer match any
+  crate in `Cargo.lock`. ([#50](https://github.com/LuDog71FR/iced-code-editor/pull/50))
+
+## [0.7.1] - 2026-11-18
+
+### Added
+
+- feat: virtual text, such as LSP inlay hints, with `CodeEditor::set_virtual_text`
+  / `clear_virtual_text` / `virtual_text` and the new `VirtualText` type. The text
+  is drawn before the character at its column and pushes the rest of the line to
+  the right, but it is never in the buffer: the cursor steps over it, and copy,
+  `content()` and the LSP sync do not see it. Each source keeps its own named
+  layer. Positions do not follow edits, so the owner replaces its layer after a
+  change. ([#46](https://github.com/LuDog71FR/iced-code-editor/pull/46))
+- feat: range styles, such as LSP semantic tokens, with
+  `CodeEditor::set_range_styles` / `clear_range_styles` / `range_styles` and the
+  new `RangeStyle` type. A style recolors a range of a line over the syntax
+  highlighting and never changes a width. Where styles overlap, layers later in
+  name order win, then later styles within a layer.
+  ([#48](https://github.com/LuDog71FR/iced-code-editor/pull/48))
+- feat: `CodeEditor::scope_color` returns the color that the syntax theme and
+  `Style::token_colors` give a TextMate scope such as `entity.name.function`, so
+  a host can color its ranges like the rest of the text.
+  ([#48](https://github.com/LuDog71FR/iced-code-editor/pull/48))
+- feat: `CodeEditor::set_virtual_text_enabled` / `with_virtual_text_enabled` /
+  `virtual_text_enabled` show or hide virtual text per editor (shown by default).
+  While hidden it takes no space, and its layers are kept.
+- feat(demo): the **Decorations** template shows inlay hints and semantic colors
+  derived from the text. The demo replaces both layers after each editor event
+  and when the theme changes. A "Show inlay hints" option hides the hints.
+
+### Fixed
+
+- fix: virtual text at the end of a line was left out of the wrap width and
+  could extend past it. It now wraps together with the last character.
+- fix: sticky scroll headers ignored virtual text and range styles. They now
+  show them like the line they pin.
+
+### Security
+
+- build: `iced-code-editor` enables only the `context_menu` feature of `iced_aw`,
+  and `demo-app` drops its unused `iced_aw` dependency. `chrono`, flagged as
+  unmaintained by RUSTSEC-2026-0543, leaves `Cargo.lock` with three other crates.
+  ([#47](https://github.com/LuDog71FR/iced-code-editor/pull/47))
+
+## [0.7.0] - 2026-11-17
+
+Several of these changes port fixes and ideas first made in the
+[rustman](https://github.com/rust-man-org/rustman) fork of this crate.
+
+### Added
+
+- feat: **Shift+Click** extends the primary selection from its anchor (or from
+  the caret) to the clicked position. Successive Shift+clicks keep the same
+  anchor, dragging continues from it, and in Vim mode the result becomes a
+  Visual selection. New `Message::ShiftClick`.
+- feat: `FoldMarkers` (`Always`, `OnGutterHover`, `Never`) chooses when fold
+  chevrons are drawn, through `CodeEditor::set_fold_markers` /
+  `fold_markers`. `OnGutterHover` keeps collapsed blocks marked; `Never` frees
+  the column while keyboard and API folding keep working.
+- feat: `FoldMarkerPosition` (`BeforeLineNumbers`, `AfterLineNumbers`) puts
+  the fold-marker column on either side of the line numbers, through
+  `CodeEditor::set_fold_marker_position` / `fold_marker_position`.
+- feat: `Style::token_colors` (`TokenColors`) recolors keys, strings, numbers,
+  literals, comments and punctuation by TextMate scope, across grammars.
+- feat: `Style::syntax_theme_name` selects any syntect bundled theme for the
+  code tokens instead of the automatic `base16-ocean` dark/light pick.
+- feat: diagnostic underlines with `CodeEditor::set_diagnostics` /
+  `diagnostics`. The new `Diagnostic` and `DiagnosticSeverity` types describe LSP
+  ranges and their severity; error, warning, information and hint colors come
+  from the active theme. Underlines follow visual lines when wrapping is on.
+- feat: `LspProcessClient` forwards `textDocument/publishDiagnostics` as the new
+  `LspEvent::Diagnostics { uri, diagnostics }`, with columns converted from
+  UTF-16 to characters, and advertises the `publishDiagnostics` capability.
+  Diagnostics for a document the client has not opened are dropped.
+- feat: `Diagnostic` has a `message` and an optional `source` (the tool that
+  reported it, such as `rustc` or `clippy`), both filled from the server's
+  diagnostic by `LspProcessClient`. Build one with `Diagnostic::new(range,
+  severity, message)` and the `with_source` builder. Because of the `String`
+  fields, `Diagnostic` is `Clone` but not `Copy`.
+  `CodeEditor::diagnostics_at(position)` and `Diagnostic::contains` find the
+  diagnostics under a position, to show their messages on hover.
+- feat: `CodeEditor::set_diagnostics_enabled` / `with_diagnostics_enabled` /
+  `diagnostics_enabled` turn diagnostics off per editor (enabled by default).
+  While off, nothing is underlined and `diagnostics_at` returns nothing; the
+  list is kept, so enabling them again shows it at once. The demo app has a
+  "Show diagnostics" toggle.
+- feat: `CodeEditor::lsp_document_uri` returns the URI of the document open
+  with the LSP client, to route per-document events to the right editor.
+- feat(demo): the demo app underlines the diagnostics its language servers
+  publish, and clears them when a tab detaches or opens another document. Their
+  messages appear in the hover tooltip with their source, above the server's
+  hover text.
+- feat: `register_syntaxes` adds `.sublime-syntax` definitions to the set every
+  editor highlights with, for languages syntect and `two-face` do not ship. Call it
+  at startup, before the first editor highlights text (the set is built once per
+  process); later calls return `SyntaxRegistrationError::AlreadyBuilt`, and an
+  invalid definition returns `SyntaxRegistrationError::Parse` without registering
+  any. Registered syntaxes are chosen by `file_extensions` and looked up before the
+  bundled ones. They form a set of their own, so building it stays cheap: they
+  include each other by scope, not the bundled ones. With nothing registered,
+  highlighting is exactly as before.
+
+### Changed
+
+- **Breaking:** `Style` has two new public fields (`syntax_theme_name`,
+  `token_colors`), so a `Style { .. }` literal must set them; styles built
+  with `theme::from_iced_theme` are unaffected.
+- A press outside the editor now releases its keyboard focus, and clicking back
+  into it restores focus, so the host no longer has to call `lose_focus()`
+  when another widget is clicked.
+- style: the canvas editor's scrollbars are a 6 px pill in an 8 px rail, 2 px
+  from the edge. The scroller is faint with the mouse away from the editor, plain
+  over it and solid over the bar or while dragging.
+- **Breaking:** `Style` has four new public fields for the underline colors
+  (`diagnostic_error_color`, `diagnostic_warning_color`,
+  `diagnostic_information_color`, `diagnostic_hint_color`); styles built with
+  `theme::from_iced_theme` take them from the iced palette.
+- **Breaking:** `LspEvent` has a new `Diagnostics` variant, so an exhaustive
+  `match` on it needs a new arm.
+
+### Fixed
+
+- fix: the editor kept keyboard focus after a click on another widget, and
+  kept consuming keystrokes (and Ctrl+C/X/A) meant for it.
+- fix: right-clicks never reached the canvas, because the context menu wrapped
+  the whole editor stack and captured the press. The caret and selection
+  handling for context clicks now runs.
+- fix: tokens that a syntax theme styles as a background highlight (base16
+  `invalid.illegal`) were drawn in the background color, so half-typed code
+  such as a stray comma vanished. They now fall back to a legible color.
+- fix(demo): the language server of an opened file was started at the file's
+  own directory (`src/`), where it cannot find the project manifest. The demo
+  now uses the nearest ancestor holding a project file (`Cargo.toml`,
+  `package.json`, `pyproject.toml`, `go.mod`, ...), else the nearest `.git`
+  directory.
+- fix: when a buffer ended with a newline, a full-document LSP change (sent
+  for example after `apply_lsp_text_edits`) stopped before the final empty line.
+  The server's copy of the document gained one empty line at the end with
+  every such change.
+- fix: syntax highlighting of a large document stopped once a frame's budget
+  ran out and only resumed on an unrelated redraw; the canvas now schedules
+  the frames needed to finish.
+
+### Performance
+
+- perf: pasting and undoing a paste splice whole line segments instead of one
+  character at a time: a 200k-character line pastes in about 0.05 ms instead
+  of 247 ms, and its undo takes about 0.01 ms instead of 473 ms.
+- perf: selection highlights are drawn only for visible rows; selecting all of
+  a 90k-line document no longer queues 90,000 rectangles per frame.
+- perf: wide-glyph (CJK) font measurements are cached per font and size
+  across editors, validated by a fresh narrow-glyph measurement; building a
+  configured editor is about 85% faster.
+- perf: syntax highlight catch-up is bounded by an 8 ms wall-clock budget per
+  frame in addition to the line budget, keeping debug builds responsive.
+
+## [0.6.0] - 2026-11-16
+
+### Added
+
+- feat: **advanced search and replace toolbar**
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40))
+  - Match whole words (`Alt+W`, `Cmd+Option+W` on macOS) and use regular
+    expressions (`Alt+R`, `Cmd+Option+R`), on top of the existing case toggle.
+  - Regex replacements expand capture groups: `$1`, `${name}`, and `$$` for a
+    literal dollar. An invalid pattern is reported in the toolbar instead of
+    matching nothing silently.
+  - Expandable multiline search and replace inputs (`Alt+M`, `Cmd+Option+M`), so
+    a match can span several lines.
+  - Select all matches as a multi-cursor selection (`Alt+Enter`,
+    `Option+Enter`).
+  - `Ctrl+Shift+Enter` (`Cmd+Shift+Enter`) replaces the next match, also in
+    multiline mode; `Ctrl+Enter` (`Cmd+Enter`) replaces all of them in one undo
+    step.
+  - Vector toolbar icons, with translated tooltips that show each button's
+    platform-specific shortcut.
+  - New dependencies: `regex` and `iced_runtime`.
+- feat: `CodeEditor::set_wrap_column` and `CodeEditor::wrap_column` change and read
+  the wrap column at runtime
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)). `Some(0)` is
+  normalized to `Some(1)`, and the value is kept while wrapping is disabled.
+- feat: `CodeEditor::with_search_replace_enabled`, the builder counterpart of
+  `set_search_replace_enabled`. The README already used it, but it did not exist,
+  so that example did not compile.
+
+### Changed
+
+- **Breaking:** `Message` has seven new variants for the search toolbar
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)):
+  `ToggleWholeWord`, `ToggleSearchRegex`, `ToggleSearchMultiline`,
+  `ToggleSearchReplace`, `SearchInputAction(text_editor::Action)`,
+  `ReplaceInputAction(text_editor::Action)` and `SelectAllSearchMatches`.
+  No variant was removed or renamed.
+- **Breaking:** `Message` is now `#[non_exhaustive]`, so a host `match` on it
+  needs a wildcard arm. Hosts that forward unhandled messages with
+  `other => editor.update(&other)`, as the README does, need no change. Future
+  variants are then no longer a breaking change.
+- While the search dialog is open, the editor now captures `Alt+C`, `Alt+W`,
+  `Alt+R`, `Alt+M`, `Alt+Enter`, `Ctrl+Enter` and `Ctrl+Shift+Enter` (their
+  `Cmd`/`Option` counterparts on macOS), so these no longer reach the host
+  application in that state. On Windows and Linux, `Ctrl+H` with the dialog open
+  now shows or hides the replacement row instead of only opening replace mode,
+  and `Enter` in an expanded (multiline) input inserts a newline
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+- style: the context menu's hover and pressed backgrounds are softer
+  ([#39](https://github.com/LuDog71FR/iced-code-editor/pull/39)).
+- style: the search and replace inputs use the application font, and their
+  placeholders are easier to read
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+
+### Fixed
+
+- fix: `with_wrap_column` now goes through the setter, so the cached wrap width is
+  invalidated when the column changes
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+- fix: indentation guides are redrawn when the indent style changes
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+- fix: Chinese text falls back to a CJK-capable font on the canvas, and glyph
+  coordinates no longer overflow
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+- fix: IME composition reuses the document text layout and is bounded to the
+  editor, the duplicate runtime preedit overlay is gone, and invalid UTF-8
+  selection ranges are rejected
+  ([#40](https://github.com/LuDog71FR/iced-code-editor/pull/40)).
+
+- test: unit tests no longer share one focused-editor slot across threads. A test
+  calling `request_focus()` could steal focus from a test running in parallel,
+  which made `select_all_unfocuses_live_inputs_without_removing_search_or_replacement_rows`
+  fail in a full run. Under `cfg(test)` the slot is now thread-local; the library
+  itself is unchanged.
+
+### Documentation
+
+- docs: `set_wrap_column` and `wrap_column` now have examples, in rustdoc and in
+  the README.
+- docs: the README listed `Shift+Tab` as moving focus to the previous editor; it
+  now documents the outdent behavior introduced in 0.5.3.
+- docs: `docs/DEV.md` brought up to date with the search toolbar (whole-word,
+  regex and multiline matching, capture-group replacements, select all matches),
+  the new source files, and the current test counts.
 
 ## [0.5.6] - 2026-11-14
 
@@ -77,11 +320,31 @@ Nothing yet.
   stronger pressed state and softer rounded corners in light and dark themes.
 - `Home` now jumps to the first non-blank character of the line, and to column 0 when
   the cursor is already there ("smart Home"), as in most code editors.
+- **Breaking:** `Shift+Tab` now removes one indentation unit before each cursor
+  instead of moving focus away from the editor
+  ([#30](https://github.com/LuDog71FR/iced-code-editor/pull/30)). The
+  `Message::FocusNavigationShiftTab` variant is replaced by `Message::Backtab`.
+  While the search dialog is open, `Shift+Tab` still cycles its fields.
 - chore(deps): `iced_aw` upgraded from 0.13 to 0.14 (still on `iced` 0.14).
 - chore(deps): demo app: `opener` upgraded from 0.8 to 0.9 (still on `zbus` 5, so
   the `zbus` audit exceptions stay).
 - chore(deps): demo app: `rfd` upgraded from 0.17 to 0.18.
 - chore(deps): dev: `criterion` upgraded from 0.5 to 0.8 (benchmarks only).
+
+### Fixed
+
+- fix: selection drag scrolls smoothly at the editor edges
+  ([#33](https://github.com/LuDog71FR/iced-code-editor/pull/33)). Drags and
+  releases outside the editor bounds are still tracked, and the scroll speed grows
+  with the distance past the edge, independent of the frame rate.
+- fix: `lose_focus` now clears the global focused-editor slot, and Backspace and
+  Delete are ignored by an editor without focus
+  ([#28](https://github.com/LuDog71FR/iced-code-editor/pull/28)).
+- fix: the Find/Replace inputs keep their focus when a sticky-scroll header
+  appears or disappears
+  ([#27](https://github.com/LuDog71FR/iced-code-editor/pull/27)).
+- fix(demo-app): the wasm32 build compiles cleanly under `-D missing-docs`
+  ([#38](https://github.com/LuDog71FR/iced-code-editor/pull/38)).
 
 ### Security
 
@@ -459,6 +722,10 @@ Nothing yet.
   `unsound` warning, and the path (`iced_wgpu` → `cryoglyph` → `lru`) is not
   selectable from this workspace. Dependabot only bumps direct dependencies,
   which is why these went unnoticed.
+
+- chore(deps): Dependabot lockfile bumps `bytes` 1.11.0 → 1.12.1
+  ([#24](https://github.com/LuDog71FR/iced-code-editor/pull/24)) and `time`
+  0.3.44 → 0.3.55 ([#25](https://github.com/LuDog71FR/iced-code-editor/pull/25)).
 
 - chore: `cargo audit` now runs in CI, as a `Security Audit` job separate from
   `build` so a new advisory is reported on its own rather than behind a build

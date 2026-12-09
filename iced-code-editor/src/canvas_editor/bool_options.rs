@@ -138,6 +138,12 @@ bool_options! {
         default: "Shown by default.", ""
         builder: "Sets built-in context-menu visibility using the builder pattern.",
         "Whether to show the built-in actions";
+    diagnostics_enabled, set_diagnostics_enabled, with_diagnostics_enabled,
+        "Returns whether diagnostics are underlined and reported on hover.",
+        "`true` if diagnostics are shown, `false` otherwise",
+        default: "Enabled by default.", ""
+        builder: "Enables or disables diagnostics using the builder pattern.",
+        "Whether to underline and report diagnostics";
     folding_enabled, set_folding_enabled, with_folding_enabled,
         "Returns whether code folding is enabled.",
         "`true` if code folding is enabled, `false` otherwise",
@@ -154,10 +160,12 @@ bool_options! {
         "Returns whether the reveal-in-file-manager action is shown.",
         "`true` if the reveal action is shown, `false` otherwise",
         default: "Off by default: the editor doesn't know its own file path.", "!";
-    search_replace_enabled, set_search_replace_enabled,
+    search_replace_enabled, set_search_replace_enabled, with_search_replace_enabled,
         "Returns whether search/replace functionality is enabled.",
         "`true` if search/replace is enabled, `false` otherwise",
-        default: "Enabled by default.", "";
+        default: "Enabled by default.", ""
+        builder: "Enables or disables search/replace using the builder pattern.",
+        "Whether to enable search/replace functionality";
     show_color_previews, set_show_color_previews, with_show_color_previews,
         "Returns whether inline color previews are drawn.",
         "`true` if color-preview swatches are rendered, `false` otherwise",
@@ -180,6 +188,12 @@ bool_options! {
         default: "Enabled by default.", ""
         builder: "Sets sticky scroll with builder pattern.",
         "Whether to pin enclosing block headers above the viewport";
+    virtual_text_enabled, set_virtual_text_enabled, with_virtual_text_enabled,
+        "Returns whether virtual text, such as inlay hints, is displayed.",
+        "`true` if virtual text is displayed, `false` otherwise",
+        default: "Enabled by default.", ""
+        builder: "Shows or hides virtual text using the builder pattern.",
+        "Whether to display virtual text";
     vim_enabled, set_vim_enabled, with_vim_enabled,
         "Returns whether Vim behavior is enabled for this editor instance.",
         "`true` if Vim behavior is enabled, `false` otherwise",
