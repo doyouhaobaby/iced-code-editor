@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-09
+
+### Fixed
+
+- fix(ime): inline composition reserves space in the text layout, shifts the
+  following text, and participates in line wrapping. Cancelling composition
+  restores the original layout without editing the buffer.
+
 ### Security
 
 - chore: `.cargo/audit.toml` drops the ignores for the two `quick-xml`
