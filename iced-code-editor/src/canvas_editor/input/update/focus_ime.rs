@@ -208,9 +208,11 @@ mod tests {
             ) {
                 renderer.draw_geometry(geometry);
             }
-            renderer
-                .screenshot(Size::new(500, 80), 2.0, Color::BLACK)
-                .chunks_exact(4)
+            let screenshot =
+                renderer.screenshot(Size::new(500, 80), 2.0, Color::BLACK);
+            let (pixels, _) = screenshot.as_chunks::<4>();
+            pixels
+                .iter()
                 .enumerate()
                 .filter(|(_, rgba)| {
                     rgba[0] > 150 && rgba[1] < 40 && rgba[2] > 150

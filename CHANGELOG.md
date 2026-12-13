@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-09
+
+### Fixed
+
+- fix(ime): inline composition reserves space in the text layout, shifts the
+  following text, and participates in line wrapping. Cancelling composition
+  restores the original layout without editing the buffer.
+
+### Changed
+
+- Update the lockfile to replace yanked releases of `pin-project-lite`, `serde`,
+  `serde_core`, and `serde_derive`.
+
 ### Security
 
 - chore: `.cargo/audit.toml` drops the ignores for the two `quick-xml`
@@ -252,8 +265,50 @@ Several of these changes port fixes and ideas first made in the
   regex and multiline matching, capture-group replacements, select all matches),
   the new source files, and the current test counts.
 
+## [0.5.6] - 2026-11-14
 
-## [0.5.3] - 2026-11-08
+### Fixed
+
+- Improve search and replace placeholder contrast in light and dark themes.
+- Use the application font for search and replace inputs to improve character rendering.
+
+## [0.5.5] - 2026-11-14
+
+### Added
+
+- Add whole-word and regular-expression search, capture-group replacements,
+  multiline search and replacement, and selection of all search results.
+- Add platform-specific search shortcuts, translated tooltips, and vector toolbar icons.
+
+### Fixed
+
+- Preserve undo history and document focus during multiline replacements and bulk selections.
+- Fix Chinese canvas font fallback and glyph coordinate overflow.
+- Bound IME preedit rendering and validate Unicode selection ranges.
+
+### Tests
+
+- Add regression coverage for search matching, replacement, toolbar layout,
+  document focus, Unicode rendering, and IME selections.
+
+## [0.5.4] - 2026-11-14
+
+### Added
+
+- Add runtime `CodeEditor::set_wrap_column` and `CodeEditor::wrap_column` APIs.
+
+### Fixed
+
+- Invalidate text and overlay geometry when the wrap column changes, normalize
+  zero to one column, and reset horizontal scrolling while wrapping is enabled.
+- Invalidate cached indent guides when the indentation style changes.
+
+### Tests
+
+- Expand rendering and editing behavior coverage for nine editor settings,
+  including wrapping, indentation, and sticky configuration behavior.
+
+## [0.5.3] - 2026-11-12
 
 ### Added
 
@@ -274,6 +329,8 @@ Several of these changes port fixes and ideas first made in the
 
 ### Changed
 
+- Use a translucent theme accent for context-menu hover backgrounds, with a
+  stronger pressed state and softer rounded corners in light and dark themes.
 - `Home` now jumps to the first non-blank character of the line, and to column 0 when
   the cursor is already there ("smart Home"), as in most code editors.
 - **Breaking:** `Shift+Tab` now removes one indentation unit before each cursor
