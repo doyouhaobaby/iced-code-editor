@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-13
+
+### Fixed
+
+- Clicks and drag selections now follow the rows shown on screen when soft
+  wrapping is enabled. The editor uses the same canvas width for drawing,
+  cursor movement, and fold markers even when a document fits without scrolling.
+
+### Changed
+
+- Update the lockfile for `form_urlencoded`, `serde_json`, and `url`.
+
 ## [0.7.2] - 2026-12-09
 
 ### Fixed
