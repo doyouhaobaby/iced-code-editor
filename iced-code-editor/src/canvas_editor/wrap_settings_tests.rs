@@ -36,7 +36,6 @@ fn editor_config_wrap_toggle_preserves_text_and_coordinates()
 fn editor_config_wrap_click_tracks_drawn_rows_without_scrolling()
 -> Result<(), &'static str> {
     use iced::advanced::renderer::Headless;
-    use iced::widget::canvas::Program;
 
     let renderer = iced::futures::executor::block_on(iced::Renderer::new(
         iced::Font::DEFAULT,
@@ -60,7 +59,8 @@ fn editor_config_wrap_click_tracks_drawn_rows_without_scrolling()
     // either resize because the entire document fits.
     for (width, row) in [(wide, 24.0), (narrow, 30.0), (wide, 24.0)] {
         let bounds = iced::Rectangle::with_size(iced::Size::new(width, height));
-        let _ = editor.draw(
+        let _ = iced::widget::canvas::Program::draw(
+            &editor,
             &None,
             &renderer,
             &iced::Theme::Dark,
