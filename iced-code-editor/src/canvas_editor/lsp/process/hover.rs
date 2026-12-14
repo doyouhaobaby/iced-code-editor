@@ -48,6 +48,28 @@ struct Builder {
 
 impl Builder {
     fn push(&mut self, value: &str, format: Format<Font>) {
+        // As in the canvas, use proportional fallback for Unicode. Some
+        // monospace fallbacks give each CJK glyph an entire wrapped row.
+        if let Some(font) = format.font
+            && font.family == iced::font::Family::Monospace
+            && !value.is_ascii()
+        {
+            for (text, ascii) in
+                crate::canvas_editor::render::text::font_runs(value)
+            {
+                let mut run = format;
+                if !ascii {
+                    run.font =
+                        Some(Font { family: Font::DEFAULT.family, ..font });
+                }
+                self.push_run(text, run);
+            }
+        } else {
+            self.push_run(value, format);
+        }
+    }
+
+    fn push_run(&mut self, value: &str, format: Format<Font>) {
         for (i, part) in value.split('\n').enumerate() {
             if i > 0 {
                 self.text.push('\n');

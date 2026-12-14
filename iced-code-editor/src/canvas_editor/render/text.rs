@@ -22,6 +22,18 @@ use crate::canvas_editor::{
     CodeEditor, ImePreedit, TAB_WIDTH, measure_char_width, measure_text_width,
 };
 
+/// Split fixed-pitch code at font fallback boundaries without allocating.
+pub(crate) fn font_runs(mut text: &str) -> impl Iterator<Item = (&str, bool)> {
+    std::iter::from_fn(move || {
+        let ascii = text.chars().next()?.is_ascii();
+        let end =
+            text.find(|ch: char| ch.is_ascii() != ascii).unwrap_or(text.len());
+        let (run, rest) = text.split_at(end);
+        text = rest;
+        Some((run, ascii))
+    })
+}
+
 // Keep ASCII on the configured fixed-pitch font. Unicode needs font fallback
 // and advanced shaping; preserve the editor's cell-based positions between runs.
 pub(super) fn draw_text_runs(
@@ -31,14 +43,7 @@ pub(super) fn draw_text_runs(
     color: iced::Color,
     ctx: &RenderContext<'_>,
 ) {
-    let mut start = 0;
-    while start < content.len() {
-        let ascii = content[start..].starts_with(|ch: char| ch.is_ascii());
-        let end = content[start..]
-            .char_indices()
-            .find(|(_, ch)| ch.is_ascii() != ascii)
-            .map_or(content.len(), |(i, _)| start + i);
-        let run = &content[start..end];
+    for (run, ascii) in font_runs(content) {
         let width =
             measure_text_width(run, ctx.full_char_width, ctx.char_width);
         frame.fill_text(canvas::Text {
@@ -56,7 +61,6 @@ pub(super) fn draw_text_runs(
             ..canvas::Text::default()
         });
         position.x += width;
-        start = end;
     }
 }
 

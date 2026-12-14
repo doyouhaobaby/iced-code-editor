@@ -1100,6 +1100,52 @@ mod tests {
     }
 
     #[test]
+    fn hover_code_keeps_chinese_comments_on_the_field_row()
+    -> Result<(), &'static str> {
+        use iced::advanced::{renderer, renderer::Headless};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let mut renderer =
+            iced::futures::executor::block_on(iced::Renderer::new(
+                iced::Font::DEFAULT,
+                14.0.into(),
+                Some("tiny-skia"),
+            ))
+            .ok_or("renderer unavailable")?;
+        let editor = CodeEditor::new("", "go").with_viewport_height(400.);
+        let mut state = LspOverlayState::new();
+        state.set_hover_position(Point::ORIGIN);
+        let code = "type Config struct {\n    DSN string // 数据库地址 (URL)\n    MaxIdleConns int // 最大空闲连接数\n}";
+        state.show_hover(format!("```go\n{code}\n```"));
+        assert_eq!(state.hover_copy_text(), code);
+
+        // Use enough width to avoid normal wrapping. Highlighting applies
+        // the actual code fonts during draw, after the initial layout.
+        let body = hover_layer(&state, &editor, 14., 20., |m| m);
+        let mut ui = UserInterface::build(
+            body,
+            iced::Size::new(700., 400.),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        drop(ui);
+        for line in 0..4 {
+            state.hover_action(text_editor::Action::Click(Point::new(
+                1.,
+                line as f32 * 20. + 10.,
+            )));
+            assert_eq!(state.hover.content.cursor().position.line, line);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hover_drag_shortcut_menu_and_repeated_button_feedback()
     -> Result<(), &'static str> {
         use iced::advanced::{clipboard, renderer::Headless};
