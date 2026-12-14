@@ -18,6 +18,7 @@ pub(super) struct Hover {
     pub plain: String,
     pub copied_at: Option<iced::time::Instant>,
     pub menu_hovered: bool,
+    pub scroll: super::hover_scroll::ScrollState,
 }
 
 impl Hover {
@@ -33,8 +34,7 @@ impl Hover {
             content: text_editor::Content::with_text(&builder.text),
             lines: Arc::new(builder.lines),
             plain: builder.text,
-            copied_at: None,
-            menu_hovered: false,
+            ..Self::default()
         }
     }
 }

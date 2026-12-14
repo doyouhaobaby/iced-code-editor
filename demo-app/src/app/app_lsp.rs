@@ -493,7 +493,7 @@ impl DemoApp {
         // The canvas only sees the pointer again once it has left the
         // floating menu, including dismissal with Escape.
         self.lsp_overlay.set_hover_menu_hovered(false);
-        if self.lsp_overlay.hover_interactive {
+        if self.lsp_overlay.hover_engaged() {
             if !self.lsp_overlay.hover_visible
                 || self.lsp_overlay_editor != Some(editor_id)
             {
@@ -564,6 +564,16 @@ impl DemoApp {
         // Clear hover if visible but no editor is associated
         if self.lsp_overlay.hover_visible && self.lsp_overlay_editor.is_none() {
             self.clear_lsp_hover();
+        }
+
+        // Moving back to the copy button can cross other symbols. Discard
+        // pending requests so they cannot replace the selected document.
+        if self.lsp_overlay.hover_selection_active() {
+            if self.lsp_overlay_editor != Some(self.active_tab_id) {
+                self.clear_lsp_hover();
+            }
+            self.lsp_hover_pending = None;
+            return;
         }
 
         // Process pending hover request if the delay has passed
@@ -806,6 +816,9 @@ impl DemoApp {
                 Ok(event) => match event {
                     // Handle hover response from LSP server
                     LspEvent::Hover { text } => {
+                        if self.lsp_overlay.hover_selection_active() {
+                            continue;
+                        }
                         let text = combine_hover_text(
                             self.lsp_hover_diagnostics.as_deref(),
                             &text,
@@ -1548,6 +1561,46 @@ mod tests {
         app.process_lsp_hover_timers();
 
         assert!(app.lsp_overlay.hover_visible);
+    }
+
+    #[test]
+    fn selected_hover_survives_exit_movement_and_late_replies_until_dismissed()
+    -> Result<(), &'static str> {
+        use iced::widget::text_editor;
+        use iced_code_editor::LspOverlayMessage;
+        let (mut app, _) = DemoApp::new();
+        let id = app.active_tab_id;
+        for escape in [true, false] {
+            app.lsp_overlay_editor = Some(id);
+            app.lsp_overlay.show_hover("selected docs".into());
+            app.lsp_overlay.hover_action(text_editor::Action::SelectAll);
+            let _ =
+                app.update(Message::LspOverlay(LspOverlayMessage::HoverExited));
+            app.lsp_hover_hide_deadline = Some(Instant::now());
+            app.process_lsp_hover_timers();
+            app.handle_lsp_hover_from_mouse(id, Point::new(150., 10.));
+            assert!(app.lsp_hover_pending.is_none());
+            let (tx, rx) = mpsc::channel();
+            app.lsp_events = Some(rx);
+            tx.send(LspEvent::Hover { text: "other docs".into() })
+                .map_err(|_| "send failed")?;
+            let _ = app.drain_lsp_events();
+            assert_eq!(app.lsp_overlay.hover_copy_text(), "selected docs");
+            assert!(app.lsp_overlay.hover_selection_active());
+            let dismiss = if escape {
+                key_pressed(iced::keyboard::Key::Named(
+                    iced::keyboard::key::Named::Escape,
+                ))
+            } else {
+                Message::EditorEvent(
+                    id,
+                    EditorMessage::MouseClick(Point::new(150., 10.)),
+                )
+            };
+            let _ = app.update(dismiss);
+            assert!(!app.lsp_overlay.hover_visible);
+        }
+        Ok(())
     }
 
     // ---- Escape closes the completion popup ----

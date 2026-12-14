@@ -656,18 +656,23 @@ greet("World")
                         );
                     }
 
-                    // Handle Escape key to close completion
-                    if let Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                        key:
-                            iced::keyboard::Key::Named(
-                                iced::keyboard::key::Named::Escape,
-                            ),
-                        ..
-                    }) = &event
-                        && self.lsp_overlay.completion_visible
+                    // Escape dismisses the topmost popup first.
+                    if let Event::Keyboard(
+                        iced::keyboard::Event::KeyPressed {
+                            key:
+                                iced::keyboard::Key::Named(
+                                    iced::keyboard::key::Named::Escape,
+                                ),
+                            ..
+                        },
+                    ) = &event
                     {
-                        self.lsp_overlay.clear_completions();
-                        self.clear_overlay_editor_if_no_hover();
+                        if self.lsp_overlay.completion_visible {
+                            self.lsp_overlay.clear_completions();
+                            self.clear_overlay_editor_if_no_hover();
+                        } else if self.lsp_overlay.hover_selection_active() {
+                            self.clear_lsp_hover();
+                        }
                     }
                 }
                 Task::none()

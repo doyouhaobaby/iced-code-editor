@@ -6,6 +6,7 @@
 use super::hover;
 use crate::CodeEditor;
 use crate::canvas_editor::features::actions::COPY_SHORTCUT;
+use crate::canvas_editor::render::view::{SCROLLBAR_SPACE, canvas_scrollbar};
 use iced::theme::palette::mix;
 use iced::time::{Duration, Instant};
 use iced::widget::{
@@ -193,9 +194,18 @@ impl LspOverlayState {
         self.hover.menu_hovered = hovered;
     }
 
-    /// Whether the pointer is over either the tooltip or its copy menu.
+    /// Keep the current document stable while dragging or copying a selection,
+    /// even after the mouse button is released outside the card.
+    pub fn hover_selection_active(&self) -> bool {
+        self.hover.scroll.active()
+            || self.hover.content.cursor().selection.is_some()
+    }
+
+    /// Whether the tooltip is in use and should survive an exit timeout.
     pub fn hover_engaged(&self) -> bool {
-        self.hover_interactive || self.hover.menu_hovered
+        self.hover_interactive
+            || self.hover.menu_hovered
+            || self.hover_selection_active()
     }
 
     /// Clears all hover-related state.
@@ -554,17 +564,19 @@ pub fn view_lsp_overlay<'a, M: Clone + 'a>(
     stack![Space::new().width(Length::Fill).height(Length::Fill), layer].into()
 }
 
+fn panel_background(theme: &Theme) -> Color {
+    let p = theme.palette();
+    mix(
+        p.background,
+        p.text,
+        if theme.extended_palette().is_dark { 0.024 } else { 0.012 },
+    )
+}
+
 fn panel(theme: &Theme) -> container::Style {
     let p = theme.palette();
     container::Style {
-        background: Some(
-            mix(
-                p.background,
-                p.text,
-                if theme.extended_palette().is_dark { 0.024 } else { 0.012 },
-            )
-            .into(),
-        ),
+        background: Some(panel_background(theme).into()),
         text_color: Some(p.text),
         border: Border {
             color: p.text.scale_alpha(0.16),
@@ -599,13 +611,20 @@ fn positioned<'a, M: 'a>(
 
 fn hover_layer<'a, M: Clone + 'a>(
     state: &'a LspOverlayState,
-    editor: &CodeEditor,
+    editor: &'a CodeEditor,
     font_size: f32,
     line_height: f32,
     f: impl Fn(LspOverlayMessage) -> M + 'a,
 ) -> Element<'a, M> {
     let anchor = state.hover_position.unwrap_or(Point::ORIGIN);
-    let width = (measure_hover_width(editor, &state.hover.plain) + 54.)
+    const COPY_SIZE: f32 = 22.;
+    let padding = iced::Padding { left: 10., right: 6., top: 7., bottom: 7. };
+    // Only the first line shares space with the floating copy button.
+    let plain = &state.hover.plain;
+    let first = plain.lines().next().unwrap_or_default();
+    let content_width = measure_hover_width(editor, plain)
+        .max(editor.measure_text_width(first) + COPY_SIZE + 8.);
+    let width = (content_width + padding.x() + SCROLLBAR_SPACE)
         .clamp(112., 560.)
         .min((editor.viewport_width() - 8.).max(1.));
     let x = anchor.x.clamp(0., (editor.viewport_width() - width - 4.).max(0.));
@@ -630,7 +649,7 @@ fn hover_layer<'a, M: Clone + 'a>(
         fa_icon("copy").size(13_f32).into()
     };
     let copied = state.hover.copied_at.is_some();
-    let copy = button(container(icon).center(22))
+    let copy = button(container(icon).center(COPY_SIZE))
         .padding(0)
         .on_press(copy_message.clone())
         .style(move |theme: &Theme, status| {
@@ -650,7 +669,9 @@ fn hover_layer<'a, M: Clone + 'a>(
                 } else {
                     0.72
                 }),
-                background: Some(ink.scale_alpha(alpha).into()),
+                background: Some(
+                    mix(panel_background(theme), ink, alpha).into(),
+                ),
                 border: iced::border::rounded(4),
                 ..Default::default()
             }
@@ -662,7 +683,6 @@ fn hover_layer<'a, M: Clone + 'a>(
         .line_height(text::LineHeight::Absolute(line_height.into()))
         .wrapping(text::Wrapping::WordOrGlyph)
         .height(Length::Shrink)
-        .max_height(height)
         .padding(0)
         .on_action(move |action| f(LspOverlayMessage::HoverAction(action)))
         .key_binding(|key| {
@@ -691,8 +711,18 @@ fn hover_layer<'a, M: Clone + 'a>(
         });
     // Keep the text editor at a stable widget-tree position. Wrapping it
     // after selection starts would lose both keyboard focus and drag state.
-    let mut body = stack![body];
-    if state.hover.content.selection().is_some_and(|s| !s.is_empty()) {
+    let viewport = scrollable(body)
+        .direction(scrollable::Direction::Vertical(
+            canvas_scrollbar().spacing(0),
+        ))
+        .style(editor.create_scrollable_style());
+    let body = Element::new(super::hover_scroll::HoverScroll {
+        viewport: viewport.into(),
+        scroll: &state.hover.scroll,
+        line_height,
+    });
+    let mut body = stack![container(body).max_height(height)];
+    if state.hover.content.cursor().selection.is_some() {
         let translations = editor.translations;
         let menu = iced_aw::ContextMenu::new(
             Space::new().width(Length::Fill).height(Length::Fill),
@@ -731,9 +761,13 @@ fn hover_layer<'a, M: Clone + 'a>(
         });
         body = body.push(menu);
     }
-    let card = container(row![body, copy].spacing(8))
+    // Keep the scrollbar reachable and the button fixed as the text scrolls.
+    let copy = container(copy)
+        .align_right(Length::Fill)
+        .padding(iced::padding::right(SCROLLBAR_SPACE));
+    let card = container(stack![body, copy])
         .width(width)
-        .padding(iced::Padding { left: 10., right: 6., top: 7., bottom: 7. })
+        .padding(padding)
         .style(panel);
     let card =
         iced::widget::opaque(mouse_area(card).on_enter(enter).on_exit(exit));
@@ -1146,6 +1180,173 @@ mod tests {
     }
 
     #[test]
+    fn hover_copy_floats_above_text_next_to_the_scrollbar()
+    -> Result<(), &'static str> {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::{Event, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let mut renderer =
+            iced::futures::executor::block_on(iced::Renderer::new(
+                iced::Font::DEFAULT,
+                14.0.into(),
+                Some("tiny-skia"),
+            ))
+            .ok_or("renderer unavailable")?;
+        let editor = CodeEditor::new("", "go").with_viewport_height(320.);
+        let mut state = LspOverlayState::new();
+        state.set_hover_position(Point::ORIGIN);
+        state.show_hover(format!(
+            "```go\ntype Config struct {{\n{}{}\n}}\n```",
+            "a".repeat(100),
+            "\nfield int".repeat(40)
+        ));
+        let view =
+            view_lsp_overlay(&state, &editor, &Theme::Dark, 14., 20., |m| m);
+        let mut ui = UserInterface::build(
+            view,
+            iced::Size::new(640., 320.),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut click = |x, y| {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::ButtonPressed(
+                        mouse::Button::Left,
+                    )),
+                    Event::Mouse(mouse::Event::ButtonReleased(
+                        mouse::Button::Left,
+                    )),
+                ],
+                mouse::Cursor::Available(Point::new(x, y)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages
+        };
+        let text_hit = |m: &LspOverlayMessage| {
+            matches!(
+                m,
+                LspOverlayMessage::HoverAction(text_editor::Action::Click(_))
+            )
+        };
+        // On a 560px card the same x is usable for text below the button.
+        assert!(click(530., 76.).iter().any(text_hit));
+        assert!(!click(548., 240.).iter().any(text_hit));
+        assert!(
+            click(530., 36.)
+                .iter()
+                .any(|m| matches!(m, LspOverlayMessage::HoverCopy))
+        );
+        // Clicking the rail moved the document, while the button stayed put.
+        assert!(click(11.,76.).iter().any(|m| matches!(m,
+            LspOverlayMessage::HoverAction(text_editor::Action::Click(p)) if p.y > 240.)));
+        Ok(())
+    }
+
+    #[test]
+    fn hover_selection_scrolls_with_wheel_and_both_edges()
+    -> Result<(), &'static str> {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::{Event, mouse, window};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let mut renderer =
+            iced::futures::executor::block_on(iced::Renderer::new(
+                iced::Font::DEFAULT,
+                14.0.into(),
+                Some("tiny-skia"),
+            ))
+            .ok_or("renderer unavailable")?;
+        let editor = CodeEditor::new("", "lua").with_viewport_height(320.);
+        let mut state = LspOverlayState::new();
+        state.set_hover_position(Point::ORIGIN);
+        let lines = (0..30).map(|i| format!("line {i:02}")).collect::<Vec<_>>();
+        state.show_hover(format!("```\n{}\n```", lines.join("\n")));
+        let mut cache = Cache::new();
+        let mut send = |state: &mut LspOverlayState, y, event| {
+            let view =
+                view_lsp_overlay(state, &editor, &Theme::Dark, 14., 20., |m| m);
+            let mut ui = UserInterface::build(
+                view,
+                iced::Size::new(640., 320.),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(Point::new(11., y)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            for message in messages {
+                if let LspOverlayMessage::HoverAction(action) = message {
+                    state.hover_action(action);
+                }
+            }
+        };
+        let moved = |y| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(11., y),
+            })
+        };
+        let prefix = |n: usize| format!("{}\n", lines[..n].join("\n"));
+        let tick = |seconds| {
+            Event::Window(window::Event::RedrawRequested(
+                Instant::now() + Duration::from_secs(seconds),
+            ))
+        };
+        send(
+            &mut state,
+            36.,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        send(&mut state, 76., moved(76.));
+        assert_eq!(state.hover_copy_text(), "line 00\nline 01\n");
+        send(
+            &mut state,
+            76.,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0., y: -80. },
+            }),
+        );
+        assert_eq!(state.hover_copy_text(), prefix(6));
+        send(&mut state, 290., moved(290.));
+        assert!(state.hover_engaged());
+        send(&mut state, 290., tick(1));
+        assert_eq!(state.hover_copy_text(), prefix(16));
+        send(&mut state, 10., moved(10.));
+        assert_eq!(state.hover_copy_text(), prefix(5));
+        send(&mut state, 10., tick(2));
+        assert_eq!(state.hover_copy_text(), prefix(4));
+        send(
+            &mut state,
+            10.,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        );
+        assert!(!state.hover.scroll.active());
+        assert!(state.hover_engaged());
+        send(&mut state, 10., tick(3));
+        assert_eq!(state.hover_copy_text(), prefix(4));
+
+        state.show_hover(format!("```\n{}\n```", lines.join("\n")));
+        send(
+            &mut state,
+            36.,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        send(&mut state, 76., moved(76.));
+        assert_eq!(state.hover_copy_text(), prefix(2));
+        Ok(())
+    }
+
+    #[test]
     fn hover_drag_shortcut_menu_and_repeated_button_feedback()
     -> Result<(), &'static str> {
         use iced::advanced::{clipboard, renderer::Headless};
@@ -1188,7 +1389,8 @@ mod tests {
             ))
         };
         let start = Point::new(11., 36.);
-        let end = Point::new(11., 56.);
+        // Release below the card and copy before moving back inside.
+        let end = Point::new(11., 96.);
         let copy = keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("c".into()),
             modified_key: keyboard::Key::Character("c".into()),

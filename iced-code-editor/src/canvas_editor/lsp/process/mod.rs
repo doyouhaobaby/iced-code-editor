@@ -13,6 +13,7 @@
 
 pub mod config;
 mod hover;
+mod hover_scroll;
 pub mod overlay;
 
 mod pending;

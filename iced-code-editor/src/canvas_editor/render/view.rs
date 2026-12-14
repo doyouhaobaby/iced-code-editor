@@ -37,10 +37,14 @@ const SCROLLER_WIDTH: f32 = 6.0;
 /// Space in pixels between the scrollbar and the editor's edge.
 const SCROLLBAR_MARGIN: f32 = 2.0;
 
+/// Total space occupied by an inset scrollbar, including both margins.
+pub(crate) const SCROLLBAR_SPACE: f32 =
+    SCROLLBAR_WIDTH + 2.0 * SCROLLBAR_MARGIN;
+
 const HORIZONTAL_BAR_HEIGHT: f32 = 12.0;
 
 /// The canvas editor's scrollbar: a thin pill, away from the edge.
-fn canvas_scrollbar() -> scrollable::Scrollbar {
+pub(crate) fn canvas_scrollbar() -> scrollable::Scrollbar {
     scrollable::Scrollbar::new()
         .width(SCROLLBAR_WIDTH)
         .scroller_width(SCROLLER_WIDTH)
@@ -102,7 +106,7 @@ impl CodeEditor {
     /// Creates the scrollable style function with custom colors.
     ///
     /// Returns a style function that configures the scrollbar appearance.
-    fn create_scrollable_style(
+    pub(crate) fn create_scrollable_style(
         &self,
     ) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style {
         let scrollbar_bg = self.style.scrollbar_background;

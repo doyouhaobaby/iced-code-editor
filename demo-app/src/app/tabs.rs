@@ -391,6 +391,23 @@ impl DemoApp {
                 return Task::none();
             }
 
+            // A press reaching the canvas is outside the opaque hover card.
+            // A release may still belong to a drag that began inside it.
+            if matches!(
+                event,
+                EditorMessage::MouseClick(_)
+                    | EditorMessage::DoubleClick(_)
+                    | EditorMessage::TripleClick(_)
+                    | EditorMessage::ShiftClick(_)
+                    | EditorMessage::AltClick(_)
+                    | EditorMessage::JumpClick(_)
+                    | EditorMessage::ContextMenuRequested(_)
+                    | EditorMessage::CloseSearch
+            ) && self.lsp_overlay.hover_selection_active()
+            {
+                self.clear_lsp_hover();
+            }
+
             // Intercept keyboard events when completion menu is visible and should show
             if self.lsp_overlay.completion_visible
                 && !self.lsp_overlay.completion_suppressed
