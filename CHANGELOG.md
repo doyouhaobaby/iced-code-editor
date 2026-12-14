@@ -7,115 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.0] - 2026-12-14
-
-### ⚠️ Breaking changes
-
-- **`LspEvent::Completion::items` is now `Vec<LspCompletion>`**, not
-  `Vec<String>`. Each item has a `label`, an optional LSP `kind` and an
-  optional `detail`. To migrate, read `item.label` where a `String` was used,
-  or call the new `LspOverlayState::set_completion_items` with the items.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- **`LspOverlayMessage` has four new variants**: `HoverAction`, `HoverCopy`,
-  `HoverCopyExpired` and `HoverMenuHovered`. An exhaustive `match` on
-  `LspOverlayMessage` no longer compiles. To migrate, handle the new variants
-  or forward them to the overlay state (`hover_action`, `copy_hover`,
-  `finish_hover_copy`, `set_hover_menu_hovered`).
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- **The default `FoldMarkers` is now `OnGutterHover`**, not `Always`. Fold
-  chevrons show only when the pointer is near the fold margin; collapsed blocks
-  stay marked. This change compiles without error but changes what users see.
-  To keep the old behavior, call `set_fold_markers(FoldMarkers::Always)`.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
+## [0.7.5] - 2026-12-14
 
 ### Added
 
-- feat: an optional interactive minimap on the right side of the editor, with
-  `CodeEditor::set_minimap_enabled` / `with_minimap_enabled` /
-  `minimap_enabled` (disabled by default).
-  Click to jump, drag the viewport or scroll with the mouse wheel. The minimap
-  follows folding and line wrapping, and the editor keeps its focus and cursor
-  during minimap navigation.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- feat(lsp): completion items show their kind icon, kind and details from the
-  language server. New `LspCompletion` type, exported by the crate. ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- feat(lsp): the read-only hover text can be selected and copied with
-  Cmd/Ctrl+C, the context menu or a copy button. The button shows a checkmark
-  for two seconds. New `LspOverlayMessage::HoverAction`, `HoverCopy`,
-  `HoverCopyExpired` and `HoverMenuHovered`.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- feat(gutter): the line number of the active line is highlighted.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- feat(demo): a minimap toggle in the Options panel.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-
-### Changed
-
-- feat(lsp): hover tooltips are more compact, with subtle borders and syntax
-  highlighting. The completion list has new styling and selection highlight.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- feat(gutter): fold markers are thin chevrons instead of solid triangles, and
-  fade in and out as the pointer approaches or leaves the fold margin.
-  ([#56](https://github.com/LuDog71FR/iced-code-editor/pull/56))
-- The default fold-marker visibility is `OnGutterHover`. See
-  "Breaking changes" above.
-- refactor: duplicated logic in the editor moved into shared helpers. The LSP
-  hover, completion, definition and formatting requests go through one
-  `send_request` path with one `utf16_position` conversion. The search, command
-  palette and go-to-line dialogs share one `key_listener` layer. Input handling
-  gains `execute_at_cursor`, `begin_deletion`, `begin_selecting_click` and
-  `apply_history_step`, and rendering gains `CodeEditor::render_context`. Vim
-  motions reuse `word::class`. No behavior or public API change; the new
-  helpers have unit tests.
-- refactor(demo): `DemoApp::update` is shorter. The LSP overlay, tab, mouse and
-  window handlers moved to named methods (`handle_lsp_overlay`,
-  `handle_new_tab`, `handle_close_tab`, `handle_lsp_window_event`). Duplicated
-  logic now goes through shared helpers: `EditorTab::new`, `EditorTab::label`,
-  `find_tab`, `tab_id_for_path`, `dismiss_completions`, `accept_completion`,
-  `schedule_hover_hide`, `report_error` and `jump_in_open_tab`. The UI gains
-  `tab_bar_rail`, `settings_row` and `view_lsp_status`. The empty
-  `view_lsp_panel` placeholder is removed. No behavior change; the new helpers
-  have unit tests.
-- build(release): `publish_release.sh` is split into `prepare` and `publish`,
-  because the `main` ruleset requires a pull request and passing checks.
-  `prepare` runs the checks, commits on `release/vX.Y.Z` and opens the pull
-  request. `publish` tags the merge commit, does a crates.io dry run, publishes
-  the crate and creates the GitHub release.
+- Hold Command on macOS or Ctrl on other platforms to underline jump targets
+  under the pointer.
+- Scroll long LSP hover tooltips and drag past the top or bottom edge to
+  select and copy text across multiple screens.
 
 ### Fixed
 
-- fix(ime): the preedit text of an active IME composition now takes inline
-  space. It pushes the rest of the line to the right and wraps with the
-  surrounding text, instead of being drawn over it.
-  ([#51](https://github.com/LuDog71FR/iced-code-editor/pull/51))
-- fix: clicks, caret placement and drag selections hit the right wrapped row
-  after a resize. When the document fits in the viewport, iced sends no scroll
-  event on resize, so hit testing used the old wrap width. Drawing and hit
-  testing now share the current canvas width.
-  ([#53](https://github.com/LuDog71FR/iced-code-editor/pull/53))
-- fix: the viewport dimensions and scroll offsets are synced during layout. The
-  available space is measured before wrapping and sizing the canvas, and the
-  scroll offsets are clamped and the render window refreshed even without a
-  scroll event. ([#53](https://github.com/LuDog71FR/iced-code-editor/pull/53))
+- Prevent blank rows in hover code blocks containing CJK comments.
+- Keep selected hover text intact when the pointer moves or a delayed LSP
+  response arrives. Escape dismisses the completion menu first, then the
+  tooltip with the selection.
 
-### Documentation
+## [0.7.4] - 2026-12-14
 
-- docs: `docs/DEV.md` documents the minimap, the LSP hover copy, the inline
-  layout of IME composition and the two-step release workflow. The minimap is
-  removed from `TODO.md`.
-- docs: the features in the README list link to their sections.
+### Added
+
+- Enable the optional interactive minimap to navigate long files. The demo
+  includes a toggle for it.
+- View LSP completion details and select and copy text from hover popups.
+
+### Changed
+
+- The gutter highlights the active line number and fades fold chevrons in on hover.
+- Resizing the editor now updates viewport dimensions and scroll offsets during layout.
+
+## [0.7.3] - 2026-12-13
+
+### Fixed
+
+- Clicks and drag selections now follow the rows shown on screen when soft
+  wrapping is enabled. The editor uses the same canvas width for drawing,
+  cursor movement, and fold markers even when a document fits without scrolling.
+
+### Changed
+
+- Update the lockfile for `form_urlencoded`, `serde_json`, and `url`.
+
+## [0.7.2] - 2026-12-09
+
+### Fixed
+
+- fix(ime): inline composition reserves space in the text layout, shifts the
+  following text, and participates in line wrapping. Cancelling composition
+  restores the original layout without editing the buffer.
+
+### Changed
+
+- Update the lockfile to replace yanked releases of `pin-project-lite`, `serde`,
+  `serde_core`, and `serde_derive`.
 
 ### Security
 
 - chore: `.cargo/audit.toml` drops the ignores for the two `quick-xml`
   advisories (RUSTSEC-2026-0194, RUSTSEC-2026-0195), which no longer match any
   crate in `Cargo.lock`. ([#50](https://github.com/LuDog71FR/iced-code-editor/pull/50))
-- fix(deps): `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
-  RUSTSEC-2026-0659) and `url` 2.5.9 (RUSTSEC-2026-0592) in `Cargo.lock`. The
-  yanked `pin-project-lite` 0.2.17 and `serde` 1.0.229 are replaced.
-  ([#52](https://github.com/LuDog71FR/iced-code-editor/pull/52))
-- fix(deps): the yanked `owned_ttf_parser` 0.25.1 is replaced by 0.25.3, with
-  `ab_glyph` 0.2.33. ([#54](https://github.com/LuDog71FR/iced-code-editor/pull/54))
 
 ## [0.7.1] - 2026-11-18
 
@@ -356,8 +306,50 @@ Several of these changes port fixes and ideas first made in the
   regex and multiline matching, capture-group replacements, select all matches),
   the new source files, and the current test counts.
 
+## [0.5.6] - 2026-11-14
 
-## [0.5.3] - 2026-11-08
+### Fixed
+
+- Improve search and replace placeholder contrast in light and dark themes.
+- Use the application font for search and replace inputs to improve character rendering.
+
+## [0.5.5] - 2026-11-14
+
+### Added
+
+- Add whole-word and regular-expression search, capture-group replacements,
+  multiline search and replacement, and selection of all search results.
+- Add platform-specific search shortcuts, translated tooltips, and vector toolbar icons.
+
+### Fixed
+
+- Preserve undo history and document focus during multiline replacements and bulk selections.
+- Fix Chinese canvas font fallback and glyph coordinate overflow.
+- Bound IME preedit rendering and validate Unicode selection ranges.
+
+### Tests
+
+- Add regression coverage for search matching, replacement, toolbar layout,
+  document focus, Unicode rendering, and IME selections.
+
+## [0.5.4] - 2026-11-14
+
+### Added
+
+- Add runtime `CodeEditor::set_wrap_column` and `CodeEditor::wrap_column` APIs.
+
+### Fixed
+
+- Invalidate text and overlay geometry when the wrap column changes, normalize
+  zero to one column, and reset horizontal scrolling while wrapping is enabled.
+- Invalidate cached indent guides when the indentation style changes.
+
+### Tests
+
+- Expand rendering and editing behavior coverage for nine editor settings,
+  including wrapping, indentation, and sticky configuration behavior.
+
+## [0.5.3] - 2026-11-12
 
 ### Added
 
@@ -378,6 +370,8 @@ Several of these changes port fixes and ideas first made in the
 
 ### Changed
 
+- Use a translucent theme accent for context-menu hover backgrounds, with a
+  stronger pressed state and softer rounded corners in light and dark themes.
 - `Home` now jumps to the first non-blank character of the line, and to column 0 when
   the cursor is already there ("smart Home"), as in most code editors.
 - **Breaking:** `Shift+Tab` now removes one indentation unit before each cursor
