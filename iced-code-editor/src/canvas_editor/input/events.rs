@@ -331,12 +331,7 @@ impl CodeEditor {
                     }
 
                     // Check for Ctrl (or Command on macOS) + Click
-                    #[cfg(target_os = "macos")]
-                    let is_jump_click = self.modifiers.get().command();
-                    #[cfg(not(target_os = "macos"))]
-                    let is_jump_click = self.modifiers.get().control();
-
-                    if is_jump_click {
+                    if self.modifiers.get().command() {
                         return Action::publish(Message::JumpClick(position));
                     }
 
@@ -374,9 +369,9 @@ impl CodeEditor {
                         .and_capture()
                 })
             }
-            mouse::Event::CursorLeft => {
-                self.update_gutter_hover(None).then(Action::request_redraw)
-            }
+            mouse::Event::CursorLeft => (self.update_gutter_hover(None)
+                || self.drawn_jump_link.get().is_some())
+            .then(Action::request_redraw),
             mouse::Event::CursorMoved { .. } => {
                 let position = cursor.position_in(bounds);
                 let changed = self.update_gutter_hover(position);
@@ -391,7 +386,8 @@ impl CodeEditor {
                 } else if let Some(position) = position {
                     Some(Action::publish(Message::MouseHover(position)))
                 } else {
-                    changed.then(Action::request_redraw)
+                    (changed || self.drawn_jump_link.get().is_some())
+                        .then(Action::request_redraw)
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {

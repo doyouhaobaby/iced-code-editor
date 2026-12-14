@@ -315,6 +315,8 @@ pub struct CodeEditor {
     /// This is updated via subscription events and used to handle modifier-dependent
     /// interactions, such as "Ctrl+Click" for jumping to a definition.
     pub(crate) modifiers: Cell<iced::keyboard::Modifiers>,
+    /// Logical line and column range underlined in the cached overlay.
+    pub(crate) drawn_jump_link: Cell<Option<(usize, usize, usize)>>,
     /// Last left-button press (time, position, consecutive count), used to
     /// detect double/triple clicks.
     pub(crate) last_click: Cell<Option<(Instant, iced::Point, u8)>>,
@@ -820,6 +822,7 @@ impl CodeEditor {
             focus_locked: false,
             show_cursor: false,
             modifiers: Cell::new(iced::keyboard::Modifiers::default()),
+            drawn_jump_link: Cell::new(None),
             last_click: Cell::new(None),
             font: iced::Font::MONOSPACE,
             ime_preedit: None,

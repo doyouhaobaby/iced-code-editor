@@ -40,7 +40,7 @@ impl canvas::Program<Message> for CodeEditor {
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         // Iced skips scroll notifications when the content fits.
         self.viewport_width.set(bounds.width);
@@ -158,6 +158,12 @@ impl canvas::Program<Message> for CodeEditor {
                 self.highlight_deadline.set(None);
             });
 
+        // The cursor can change without any edits or caret movement.
+        let jump_link =
+            cursor.position_in(bounds).and_then(|p| self.jump_link_at(p));
+        if self.drawn_jump_link.replace(jump_link) != jump_link {
+            self.overlay_cache.clear();
+        }
         let visual_lines_for_overlay = visual_lines;
         let overlay_geometry =
             self.overlay_cache.draw(renderer, bounds.size(), |frame| {
@@ -206,7 +212,14 @@ impl canvas::Program<Message> for CodeEditor {
                 self.draw_matching_bracket_highlight(frame, &ctx);
                 self.draw_selection_highlight(frame, &ctx, start_idx..end_idx);
                 self.draw_diagnostics(frame, &ctx, start_idx, end_idx);
-                self.draw_jump_link_highlight(frame, &ctx, bounds, _cursor);
+                if let Some(link) = jump_link {
+                    self.draw_jump_link_highlight(
+                        frame,
+                        &ctx,
+                        link,
+                        start_idx..end_idx,
+                    );
+                }
                 frame.with_clip(code_clip, |frame| {
                     self.draw_cursor(frame, &ctx)
                 });
@@ -259,10 +272,18 @@ impl canvas::Program<Message> for CodeEditor {
                 return Some(Action::request_redraw());
             }
         }
+        let update_modifiers = |modifiers: keyboard::Modifiers| {
+            let previous = self.modifiers.replace(modifiers);
+            (previous.command() != modifiers.command())
+                .then(Action::request_redraw)
+        };
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                self.modifiers.set(*modifiers);
-                None
+            Event::Keyboard(
+                keyboard::Event::ModifiersChanged(modifiers)
+                | keyboard::Event::KeyReleased { modifiers, .. },
+            ) => update_modifiers(*modifiers),
+            Event::Window(iced::window::Event::Unfocused) => {
+                update_modifiers(keyboard::Modifiers::empty())
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -271,7 +292,7 @@ impl canvas::Program<Message> for CodeEditor {
                 text,
                 ..
             }) => {
-                self.modifiers.set(*modifiers);
+                let redraw = update_modifiers(*modifiers);
                 self.handle_keyboard_event(
                     key,
                     modified_key,
@@ -280,12 +301,7 @@ impl canvas::Program<Message> for CodeEditor {
                     bounds,
                     &cursor,
                 )
-            }
-            Event::Keyboard(keyboard::Event::KeyReleased {
-                modifiers, ..
-            }) => {
-                self.modifiers.set(*modifiers);
-                None
+                .or(redraw)
             }
             Event::Mouse(mouse_event) => {
                 self.handle_mouse_event(mouse_event, bounds, &cursor)
@@ -297,7 +313,7 @@ impl canvas::Program<Message> for CodeEditor {
         }
     }
 
-    /// Uses the text-selection cursor over the editable code area.
+    /// Uses a pointer over jump targets and a text cursor elsewhere in code.
     ///
     /// The gutter keeps the default cursor, except for an interactive fold
     /// chevron. Checking the cursor against `bounds` is important because a
@@ -312,7 +328,9 @@ impl canvas::Program<Message> for CodeEditor {
             return mouse::Interaction::default();
         };
 
-        if self.fold_header_at_point(position).is_some() {
+        if self.fold_header_at_point(position).is_some()
+            || self.jump_link_at(position).is_some()
+        {
             mouse::Interaction::Pointer
         } else if position.x >= self.gutter_width() {
             mouse::Interaction::Text
@@ -420,6 +438,71 @@ mod tests {
         assert!(editor.fold_opacity.get() < halfway);
         assert!(!tick(240));
         assert!(editor.fold_opacity.get() < f32::EPSILON);
+    }
+
+    #[test]
+    fn command_hover_redraws_the_underlined_word_without_clicking()
+    -> Result<(), &'static str> {
+        use iced::advanced::{
+            Renderer as _, graphics::geometry::Renderer as _,
+            renderer::Headless,
+        };
+        use iced::widget::canvas::Program as _;
+        let mut renderer =
+            iced::futures::executor::block_on(iced::Renderer::new(
+                iced::Font::DEFAULT,
+                14.0.into(),
+                Some("tiny-skia"),
+            ))
+            .ok_or("renderer unavailable")?;
+        let editor = CodeEditor::new("return defaultConfig()", "go");
+        let bounds = Rectangle::with_size(Size::new(400., 60.));
+        let at = |column: f32| {
+            mouse::Cursor::Available(Point::new(
+                editor.gutter_width() + 5. + column * editor.char_width,
+                editor.line_height / 2.,
+            ))
+        };
+        let mut draw = |cursor| {
+            renderer.reset(bounds);
+            for geometry in
+                editor.draw(&None, &renderer, &Theme::Dark, bounds, cursor)
+            {
+                renderer.draw_geometry(geometry);
+            }
+            renderer.screenshot(Size::new(400, 60), 1., iced::Color::BLACK)
+        };
+        let modifiers = |keys| {
+            let action = canvas::Program::<Message>::update(
+                &editor,
+                &mut None,
+                &Event::Keyboard(keyboard::Event::ModifiersChanged(keys)),
+                bounds,
+                at(10.),
+            );
+            assert!(matches!(
+                action.map(Action::into_inner),
+                Some((None, iced::window::RedrawRequest::NextFrame, _))
+            ));
+        };
+        let plain = draw(at(10.));
+        modifiers(keyboard::Modifiers::COMMAND);
+        let linked = draw(at(10.));
+        assert!(linked != plain);
+        assert_eq!(editor.drawn_jump_link.get(), Some((0, 7, 20)));
+        assert_eq!(
+            editor_mouse_interaction(&editor, bounds, at(10.)),
+            mouse::Interaction::Pointer
+        );
+        assert!(draw(at(2.)) != linked);
+        assert_eq!(editor.drawn_jump_link.get(), Some((0, 0, 6)));
+        assert!(draw(at(6.2)) == plain);
+        assert!(draw(at(10.)) == linked);
+        assert!(draw(mouse::Cursor::Unavailable) == plain);
+        assert!(draw(at(10.)) == linked);
+        modifiers(keyboard::Modifiers::empty());
+        assert!(draw(at(10.)) == plain);
+        Ok(())
     }
 
     fn editor_mouse_interaction(

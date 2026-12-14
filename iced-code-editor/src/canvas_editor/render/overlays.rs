@@ -1,11 +1,10 @@
 //! Overlay-layer rendering: current-line highlight, search/selection/bracket
 //! highlights, and cursor/caret drawing for [`CodeEditor`].
 
-use iced::mouse;
 use iced::widget::canvas;
 use std::ops::Range;
 
-use iced::{Color, Point, Rectangle, Size};
+use iced::{Color, Point, Size};
 
 use super::text::{RenderContext, calculate_segment_geometry};
 use super::wrapping::{VisualLine, WrappingCalculator};
@@ -540,84 +539,73 @@ impl CodeEditor {
         }
     }
 
-    /// Draws underlines for jumpable links when modifier is held.
+    /// Cursor placement snaps to the nearest caret, including past the end
+    /// of a line. Only indicate a link inside the actual word bounds.
+    pub(super) fn jump_link_at(
+        &self,
+        point: Point,
+    ) -> Option<(usize, usize, usize)> {
+        if !self.modifiers.get().command() {
+            return None;
+        }
+        let (line, col) = self.calculate_cursor_from_point(point)?;
+        let rows = self.visual_lines();
+        let row = rows.get((point.y / self.line_height) as usize)?;
+        let text = self.buffer.line(line);
+        let start = Self::word_start_in_line(text, col);
+        let end = Self::word_end_in_line(text, col);
+        let from = start.max(row.start_col);
+        let to = end.min(row.end_col);
+        if from >= to {
+            return None;
+        }
+        let (x, width) = calculate_segment_geometry(
+            text,
+            row.start_col,
+            from,
+            to,
+            self.gutter_width() + 5.0 - self.horizontal_scroll_offset.get(),
+            self.full_char_width,
+            self.char_width,
+            &self.virtual_text_widths(line),
+        );
+        (x..x + width).contains(&point.x).then_some((line, start, end))
+    }
+
     pub(super) fn draw_jump_link_highlight(
         &self,
         frame: &mut canvas::Frame,
         ctx: &RenderContext,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
+        (line, start, end): (usize, usize, usize),
+        window: Range<usize>,
     ) {
-        #[cfg(target_os = "macos")]
-        let modifier_active = self.modifiers.get().command();
-        #[cfg(not(target_os = "macos"))]
-        let modifier_active = self.modifiers.get().control();
-
-        if !modifier_active {
-            return;
-        }
-
-        let Some(point) = cursor.position_in(bounds) else {
-            return;
-        };
-
-        if let Some((line, col)) = self.calculate_cursor_from_point(point) {
-            let line_content = self.buffer.line(line);
-
-            let start_col = Self::word_start_in_line(line_content, col);
-            let end_col = Self::word_end_in_line(line_content, col);
-
-            if start_col >= end_col {
-                return;
+        let hints = self.virtual_text_widths(line);
+        for (idx, (from, to)) in selection_segments(
+            ctx.visual_lines,
+            (line, start),
+            (line, end),
+            window,
+        ) {
+            if from >= to {
+                continue;
             }
-
-            // Find the first visual line for this logical line
-            if let Some(mut idx) =
-                WrappingCalculator::logical_to_visual(ctx.visual_lines, line, 0)
-            {
-                // Iterate all visual lines belonging to this logical line
-                while idx < ctx.visual_lines.len() {
-                    let visual_line = &ctx.visual_lines[idx];
-                    if visual_line.logical_line != line {
-                        break;
-                    }
-
-                    // Check intersection
-                    let seg_start = visual_line.start_col.max(start_col);
-                    let seg_end = visual_line.end_col.min(end_col);
-
-                    if seg_start < seg_end {
-                        let (x, width) = calculate_segment_geometry(
-                            line_content,
-                            visual_line.start_col,
-                            seg_start,
-                            seg_end,
-                            ctx.gutter_width + 5.0
-                                - ctx.horizontal_scroll_offset,
-                            ctx.full_char_width,
-                            ctx.char_width,
-                            &self.virtual_text_widths(line),
-                        );
-
-                        let y = idx as f32 * ctx.line_height + ctx.line_height; // Underline at bottom
-
-                        // Draw underline
-                        let path = canvas::Path::line(
-                            Point::new(x, y),
-                            Point::new(x + width, y),
-                        );
-
-                        frame.stroke(
-                            &path,
-                            canvas::Stroke::default()
-                                .with_color(self.style.text_color) // Use text color or link color
-                                .with_width(1.0),
-                        );
-                    }
-
-                    idx += 1;
-                }
-            }
+            let (x, width) = calculate_segment_geometry(
+                self.buffer.line(line),
+                ctx.visual_lines[idx].start_col,
+                from,
+                to,
+                ctx.gutter_width + 5.0 - ctx.horizontal_scroll_offset,
+                ctx.full_char_width,
+                ctx.char_width,
+                &hints,
+            );
+            let y = (idx + 1) as f32 * ctx.line_height - 1.5;
+            frame.stroke(
+                &canvas::Path::line(Point::new(x, y), Point::new(x + width, y)),
+                canvas::Stroke::default()
+                    .with_color(self.style.text_color)
+                    .with_width(1.0),
+            );
         }
     }
 }
