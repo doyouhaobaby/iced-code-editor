@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-15
+
 - Hover documentation links now show a hand cursor and underline. Click to
   open a web page in your default browser or jump to a source location in the
   demo editor. Hosts matching `LspOverlayMessage` exhaustively must handle
