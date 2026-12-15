@@ -13,7 +13,7 @@ keywords = ["gui", "interface", "widgets", "iced", "editor"]
 categories = ["gui"]
 
 [features]
-lsp-process = ["dep:serde_json"]
+lsp-process = ["dep:serde_json", "dep:webbrowser", "dep:url"]
 two-face = ["dep:two-face"]
 # Exposes internal hot-path functions for the criterion benchmark harness.
 bench = []
@@ -32,6 +32,10 @@ iced_aw = { version = "0.14", default-features = false, features = ["context_men
 rust-i18n = "4.2.4"
 unicode-width = "0.2.2"
 serde_json = { version = "1", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+url = { version = "2", optional = true }
+webbrowser = { version = "1.2", features = ["hardened"], optional = true }
 
 [dev-dependencies]
 iced_runtime = "0.14"

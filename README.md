@@ -1121,6 +1121,12 @@ editor.set_diagnostics(diagnostics);
 The completion event carries `Vec<LspCompletion>` with a label and optional kind
 and detail. For a plain `Vec<String>`, use `overlay.set_completions` instead.
 
+Hover links show a pointer and underline. HTTP(S) links open in the default
+browser on release. Local file links emit `LspOverlayMessage::HoverFile(path,
+line, column)` with zero-based coordinates. Handle this in your editor's
+navigation code and check workspace permissions before reading the file.
+The demo asks before opening a new file outside the workspace.
+
 Route these messages in your update function to enable read-only drag
 selection and scrolling. Right-click selected text to copy it. The copy button
 uses the selection or the whole tooltip and shows a checkmark for two seconds.

@@ -454,6 +454,9 @@ pub enum LspOverlayMessage {
     HoverEntered,
     /// Forward to [LspOverlayState::hover_action] for selection and scrolling.
     HoverAction(text_editor::Action),
+    /// Open a local document at a zero-based line and column. The host
+    /// should apply its workspace trust policy before reading the file.
+    HoverFile(std::path::PathBuf, usize, usize),
     /// Copy via [LspOverlayState::copy_hover].
     HoverCopy,
     /// End the checkmark via [LspOverlayState::finish_hover_copy].
@@ -678,6 +681,8 @@ fn hover_layer<'a, M: Clone + 'a>(
         });
     let menu_enter = f(LspOverlayMessage::HoverMenuHovered(true));
     let menu_exit = f(LspOverlayMessage::HoverMenuHovered(false));
+    let f = std::rc::Rc::new(f);
+    let on_file = f.clone();
     let body = text_editor(&state.hover.content)
         .size(font_size)
         .line_height(text::LineHeight::Absolute(line_height.into()))
@@ -718,7 +723,11 @@ fn hover_layer<'a, M: Clone + 'a>(
         .style(editor.create_scrollable_style());
     let body = Element::new(super::hover_scroll::HoverScroll {
         viewport: viewport.into(),
-        scroll: &state.hover.scroll,
+        hover: &state.hover,
+        font_size,
+        on_file: Box::new(move |path, line, col| {
+            on_file(LspOverlayMessage::HoverFile(path, line, col))
+        }),
         line_height,
     });
     let mut body = stack![container(body).max_height(height)];
@@ -1175,6 +1184,133 @@ mod tests {
                 line as f32 * 20. + 10.,
             )));
             assert_eq!(state.hover.content.cursor().position.line, line);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hover_link_opens_on_release_unless_dragged() -> Result<(), &'static str>
+    {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::{Event, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        let mut renderer =
+            iced::futures::executor::block_on(iced::Renderer::new(
+                iced::Font::DEFAULT,
+                14.0.into(),
+                Some("tiny-skia"),
+            ))
+            .ok_or("renderer unavailable")?;
+        let editor = CodeEditor::new("", "go").with_viewport_height(320.);
+        let mut state = LspOverlayState::new();
+
+        state.set_hover_position(Point::ORIGIN);
+        let path = std::env::temp_dir().join("Go 文档 #1.go");
+        let file = format!(
+            "{}#242,6",
+            url::Url::from_file_path(&path).map_err(|_| "uri")?
+        );
+        let web = "https://pkg.go.dev/context#Context.Done";
+        let pipelines = "https://blog.golang.org/pipelines";
+        for (target, dragged) in [
+            (pipelines, false),
+            (pipelines, true),
+            (web, false),
+            (web, true),
+            (file.as_str(), false),
+            (file.as_str(), true),
+        ] {
+            let point = if target == web {
+                state.show_hover(format!(
+                    "{}\n\n[`(context.Context).Done` on pkg.go.dev]({target})",
+                    "line\n\n".repeat(24)
+                ));
+                Point::new(80., 257.)
+            } else if target == pipelines {
+                state.show_hover(r"}\
+See https\://blog.golang.org/pipelines for more examples of how to use a Done channel for cancellation.".into());
+                Point::new(90., 56.)
+            } else {
+                state.show_hover(format!("[Go documentation]({target})"));
+                Point::new(35., 36.)
+            };
+            let mut ui = UserInterface::build(
+                view_lsp_overlay(
+                    &state,
+                    &editor,
+                    &Theme::Dark,
+                    14.,
+                    20.,
+                    |m| m,
+                ),
+                iced::Size::new(640., 320.),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let mut send = |event, position| {
+                ui.update(
+                    &[Event::Mouse(event)],
+                    mouse::Cursor::Available(position),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                )
+                .0
+            };
+            if target == web {
+                send(
+                    mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0., y: -2000. },
+                    },
+                    point,
+                );
+            }
+            let status =
+                send(mouse::Event::CursorMoved { position: point }, point);
+            assert!(matches!(
+                status,
+                iced_runtime::user_interface::State::Updated {
+                    mouse_interaction: mouse::Interaction::Pointer,
+                    ..
+                }
+            ));
+            send(mouse::Event::ButtonPressed(mouse::Button::Left), point);
+            let position =
+                Point::new(point.x + if dragged { 12. } else { 1. }, point.y);
+            send(mouse::Event::CursorMoved { position }, position);
+            send(mouse::Event::ButtonReleased(mouse::Button::Left), position);
+            drop(ui);
+            assert_eq!(
+                messages.iter().any(|m| matches!(
+                    m,
+                    LspOverlayMessage::HoverAction(text_editor::Action::Drag(
+                        _
+                    ))
+                )),
+                dragged
+            );
+            let mut file_jump = None;
+            for message in messages {
+                match message {
+                    LspOverlayMessage::HoverAction(action) => {
+                        state.hover_action(action)
+                    }
+                    LspOverlayMessage::HoverFile(path, line, col) => {
+                        file_jump = Some((path, line, col))
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                file_jump,
+                (!dragged && target == file).then(|| (path.clone(), 241, 5))
+            );
+            assert_eq!(
+                state.hover.opened.take().as_deref(),
+                (!dragged && target != file).then_some(target)
+            );
         }
         Ok(())
     }

@@ -760,6 +760,10 @@ impl DemoApp {
             LspOverlayMessage::HoverAction(action) => {
                 self.lsp_overlay.hover_action(action);
             }
+            LspOverlayMessage::HoverFile(path, line, column) => {
+                self.clear_lsp_hover();
+                return self.handle_hover_file(path, line, column);
+            }
             LspOverlayMessage::HoverCopy => {
                 // A menu can extend beyond the card. Ignore the old exit
                 // deadline while showing the copy confirmation.
@@ -1152,6 +1156,27 @@ mod tests {
         assert_eq!(
             path_to_file_uri(Path::new("/home/user/demo.lua")),
             "file:///home/user/demo.lua"
+        );
+    }
+
+    #[test]
+    fn hover_file_reuses_open_tab_and_positions_cursor() {
+        let (mut app, _) = DemoApp::new();
+        let path = std::env::temp_dir().join("Go 文档.go");
+        let _ = app.handle_file_opened(Ok((
+            path.clone(),
+            "package doc\ntype Target struct{}".into(),
+        )));
+        let target = app.active_tab_id;
+        let _ = app.update(Message::NewTab);
+        app.lsp_overlay.show_hover("Target".into());
+        let _ =
+            app.handle_lsp_overlay(LspOverlayMessage::HoverFile(path, 1, 5));
+        assert!(!app.lsp_overlay.hover_visible);
+        assert_eq!(app.active_tab_id, target);
+        assert_eq!(
+            app.get_active_tab().map(|tab| tab.editor.cursor_position()),
+            Some((1, 5))
         );
     }
 

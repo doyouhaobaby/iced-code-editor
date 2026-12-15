@@ -312,6 +312,50 @@ impl DemoApp {
         )
     }
 
+    /// Only a deliberate documentation click may request access outside
+    /// the workspace. Ordinary definition responses remain confined.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn handle_hover_file(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    ) -> Task<Message> {
+        if let Some(task) = self.jump_in_open_tab(&path, line, col) {
+            return task;
+        }
+        if !path.is_file() {
+            self.report_error(format!("Cannot open {}", path.display()));
+            return Task::none();
+        }
+        if Self::is_lsp_jump_target_allowed(&path) {
+            return self.handle_jump_to_file(path, line, col);
+        }
+        let Ok(target) = path.canonicalize() else {
+            self.report_error(format!("Cannot resolve {}", path.display()));
+            return Task::none();
+        };
+        if let Some(task) = self.jump_in_open_tab(&target, line, col) {
+            return task;
+        }
+        Task::perform(
+            async move {
+                let decision = rfd::AsyncMessageDialog::new()
+                    .set_title("Open file outside workspace?")
+                    .set_description(format!(
+                        "Open this linked file in the editor?\n{}",
+                        target.display()
+                    ))
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show()
+                    .await;
+                (decision == rfd::MessageDialogResult::Ok).then_some(target)
+            },
+            std::convert::identity,
+        )
+        .and_then(move |target| Self::read_jump_target(target, line, col))
+    }
+
     /// Opens the target of a jump-to-definition at `line`, `col`, reusing
     /// the tab that already shows it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -336,7 +380,15 @@ impl DemoApp {
             return task;
         }
 
-        // Open file in new tab (or reuse empty one)
+        Self::read_jump_target(path, line, col)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_jump_target(
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    ) -> Task<Message> {
         Task::perform(file_ops::read_file(path), move |result| {
             Message::FileOpenedAndJump(result.map(|(p, c)| (p, c, line, col)))
         })

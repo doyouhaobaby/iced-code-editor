@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Hover documentation links now show a hand cursor and underline. Click to
+  open a web page in your default browser or jump to a source location in the
+  demo editor. Hosts matching `LspOverlayMessage` exhaustively must handle
+  the new `HoverFile(path, line, column)` variant.
+
 ## [0.8.0] - 2026-12-14
 
 ### ⚠️ Breaking changes
